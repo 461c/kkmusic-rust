@@ -1,0 +1,17 @@
+# KKMusic Rust
+
+参照 [461c/YesPlayMusic 的 Windows 客户端](https://github.com/461c/YesPlayMusic/tree/7d4f9b61472987455a4b7f4d42d6204e1f4773ee) 用 Rust 重写的桌面客户端。使用 egui 绘制界面，Rodio 解码并输出音频，Reqwest 请求音乐数据。目前为开发版本。
+
+## 构建
+
+Windows x64 需要 Rust stable MSVC 和 Visual Studio C++ Build Tools。运行 `cargo run --locked --release` 启动应用，运行 `cargo test --locked` 执行测试。GitHub Actions 的 Windows x64 工作流构建便携 EXE 与当前用户 NSIS 安装包。
+
+## 使用
+
+发现页可以浏览歌单和搜索歌曲。点击曲目开始播放，播放器提供队列、进度、音量和时间轴歌词。Ctrl+F 聚焦搜索，空格播放或暂停，Esc 收起歌词。
+
+默认公开接口的可用性受音乐服务和地区限制。扫码、我的歌单、私人 FM、每日推荐和音质选择依赖兼容的网易云音乐 API，可在「设置 → 其它」填写自己信任的服务地址。扫码会话保存在内存中，重启后需要重新登录。音频缓存按服务、会话、曲目与音质区分。
+
+尚待对齐的范围包括完整账户与曲库管理、人物动态、MV、听歌上报、设置云同步、原版全部桌面集成、外观与动画。尚未完成 Windows 实机逐页对照验收。
+
+原作与图标保留项目 MIT 许可证和原作者署名。
