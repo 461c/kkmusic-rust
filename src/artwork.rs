@@ -191,3 +191,30 @@ impl BytesLoader for Artwork {
             .sum()
     }
 }
+
+pub fn save_manual(
+    scope: u64,
+    url: &str,
+    http: &reqwest::blocking::Client,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    if url.is_empty() {
+        return Ok(());
+    }
+    let url = url.replacen("http://", "https://", 1);
+    let file = path(scope, &url).ok_or("封面地址无效")?;
+    if file.is_file() {
+        return Ok(());
+    }
+    let bytes = download(http, &url)?;
+    if stop.load(Ordering::Acquire) {
+        return Err("任务已取消".into());
+    }
+    let dir = file.parent().unwrap();
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    tmp.write_all(&bytes).map_err(|e| e.to_string())?;
+    tmp.persist(file).map_err(|e| e.to_string())?;
+    Ok(())
+}

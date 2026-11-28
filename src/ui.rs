@@ -119,6 +119,9 @@ pub struct App {
     video: Option<crate::video::Video>,
     prefs: Preferences,
     artwork: std::sync::Arc<crate::artwork::Artwork>,
+    marks: HashMap<(u64, String), crate::manual_cache::Mark>,
+    manual: Option<(u64, crate::manual_cache::Job)>,
+    manual_status: String,
     api: Api,
     session: String,
     scope: u64,
@@ -244,6 +247,12 @@ impl App {
             #[cfg(windows)]
             video: None,
             artwork,
+            marks: cc
+                .storage
+                .and_then(|s| eframe::get_value(s, "manual-marks"))
+                .unwrap_or_default(),
+            manual: None,
+            manual_status: String::new(),
             endpoint: prefs.base.clone(),
             prefs,
             api,
@@ -491,6 +500,9 @@ impl App {
         }
     }
     fn advance(&mut self, ctx: &Context, delta: isize, ended: bool) {
+        if matches!(self.page(), Page::Video(..)) {
+            return;
+        }
         let n = self.queue.len();
         if n == 0 {
             return;
@@ -508,6 +520,16 @@ impl App {
         self.play(ctx, next);
     }
     fn toggle(&mut self, ctx: &Context) {
+        #[cfg(windows)]
+        if matches!(self.page(), Page::Video(..)) {
+            if let Some(v) = &self.video {
+                if let Err(e) = v.toggle() {
+                    self.status = e.to_string();
+                }
+            }
+            return;
+        }
+
         if let Some(s) = self
             .output
             .as_ref()
@@ -531,6 +553,10 @@ impl App {
                     self.status = format!("无法更新 Windows 凭据：{e}");
                     return;
                 }
+                if let Some((_, job)) = &self.manual {
+                    job.cancel();
+                }
+                self.manual_status.clear();
                 self.library_query.clear();
                 self.editing_playlist.clear();
                 self.favorite_ids = None;
@@ -1468,6 +1494,179 @@ impl App {
             self.go(ctx, Page::Profile(id, Section::Activity));
         }
     }
+    fn poll_manual(&mut self) {
+        let Some((scope, job)) = &self.manual else {
+            return;
+        };
+        let scope = *scope;
+        let events: Vec<_> = job.rx.try_iter().collect();
+        for e in events {
+            use crate::manual_cache::Progress;
+            match e {
+                Progress::Done(r) => {
+                    self.manual = None;
+                    if scope == self.scope {
+                        self.manual_status = r
+                            .map(|_| "已更新标记的集合".to_owned())
+                            .unwrap_or_else(|e| e);
+                    }
+                }
+                _ if scope != self.scope || self.prefs.offline => {}
+                Progress::Status(s) => self.manual_status = s,
+                Progress::Collection(t, mut tracks, ids) => {
+                    let page = if t.album {
+                        Page::Album(t.item)
+                    } else {
+                        Page::Playlist(t.item)
+                    };
+                    let key = format!("{scope}:{}", serde_json::to_string(&page).unwrap());
+                    if let Some(old) = self.cache.get(&key) {
+                        let seen: std::collections::HashSet<_> =
+                            tracks.iter().map(|s| s.id).collect();
+                        for s in old.songs.iter().filter(|s| !seen.contains(&s.id)) {
+                            player::pin(scope, s.id);
+                            tracks.push(s.clone());
+                        }
+                    }
+                    let c = Content {
+                        songs: tracks,
+                        offset: ids.len(),
+                        ids,
+                        ..Default::default()
+                    };
+                    if self.page() == page {
+                        self.content = c.clone();
+                    }
+                    self.cache.insert(key, c);
+                }
+            }
+        }
+    }
+    fn manual_settings(&mut self, ui: &mut Ui, ctx: &Context) {
+        use crate::manual_cache::{Job, Target};
+        ui.collapsing("按歌单或专辑缓存", |ui| {
+            if self.manual.is_some() {
+                ui.label(&self.manual_status);
+                if ui.button("取消更新").clicked() {
+                    if let Some((_, job)) = &self.manual {
+                        job.cancel();
+                    }
+                }
+                return;
+            }
+            let key = |p: &Page| format!("{}:{}", self.scope, serde_json::to_string(p).unwrap());
+            let mine = self.cache.get(&key(&Page::Mine));
+            let owner = mine.and_then(|c| c.person.as_ref()).map(|p| p.id);
+            let mut groups: Vec<(&str, Vec<Collection>, bool)> = vec![];
+            for (label, group) in [("我喜欢", 0), ("创建", 1), ("收藏", 2)] {
+                groups.push((
+                    label,
+                    mine.into_iter()
+                        .flat_map(|c| &c.covers)
+                        .filter(|p| match group {
+                            0 => p.liked && Some(p.owner) == owner,
+                            1 => !p.liked && Some(p.owner) == owner,
+                            _ => Some(p.owner) != owner,
+                        })
+                        .cloned()
+                        .collect(),
+                    false,
+                ));
+            }
+            groups.push((
+                "专辑",
+                self.cache
+                    .get(&key(&Page::Albums))
+                    .map(|c| c.covers.clone())
+                    .unwrap_or_default(),
+                true,
+            ));
+            let mut targets = vec![];
+            for (label, items, album) in groups {
+                if items.is_empty() {
+                    continue;
+                }
+                ui.collapsing(label, |ui| {
+                    ui.horizontal(|ui| {
+                        for art in [true, false] {
+                            let name = if art { "全部封面" } else { "全部音频" };
+                            let mut checked = items.iter().all(|p| {
+                                self.marks
+                                    .get(&(self.scope, Target::key(album, p.id)))
+                                    .is_some_and(|m| if art { m.art } else { m.audio })
+                            });
+                            if ui.checkbox(&mut checked, name).changed() {
+                                for p in &items {
+                                    let mark = self
+                                        .marks
+                                        .entry((self.scope, Target::key(album, p.id)))
+                                        .or_default();
+                                    if art {
+                                        mark.art = checked;
+                                    } else {
+                                        mark.audio = checked;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    for p in &items {
+                        let mark = self
+                            .marks
+                            .entry((self.scope, Target::key(album, p.id)))
+                            .or_default();
+                        ui.horizontal(|ui| {
+                            ui.label(&p.title);
+                            ui.checkbox(&mut mark.art, "封面");
+                            ui.checkbox(&mut mark.audio, "音频");
+                        });
+                    }
+                });
+                for item in items {
+                    if let Some(mark) = self
+                        .marks
+                        .get(&(self.scope, Target::key(album, item.id)))
+                        .filter(|m| m.art || m.audio)
+                    {
+                        targets.push(Target {
+                            album,
+                            item,
+                            mark: mark.clone(),
+                        });
+                    }
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.button("查看我的歌单").clicked() {
+                    self.go(ctx, Page::Mine);
+                }
+                if ui.button("查看收藏专辑").clicked() {
+                    self.go(ctx, Page::Albums);
+                }
+                if ui
+                    .add_enabled(
+                        !targets.is_empty() && !self.prefs.offline && !self.session.is_empty(),
+                        Button::new("更新已标记"),
+                    )
+                    .clicked()
+                {
+                    self.manual_status = "准备更新".into();
+                    self.manual = Some((
+                        self.scope,
+                        Job::start(
+                            self.api.clone(),
+                            self.scope,
+                            self.prefs.quality.clone(),
+                            targets,
+                        ),
+                    ));
+                }
+            });
+            if !self.manual_status.is_empty() {
+                ui.label(&self.manual_status);
+            }
+        });
+    }
     fn settings(&mut self, ui: &mut Ui, ctx: &Context) {
         ui.heading("设置");
         ui.add_space(16.);
@@ -1517,11 +1716,15 @@ impl App {
                 });
             }
             1 => {
+                self.manual_settings(ui, ctx);
                 ui.checkbox(&mut self.prefs.cache, "自动保存已播放的完整音频");
                 if ui
                     .checkbox(&mut self.prefs.offline, "纪念模式（仅使用本地内容）")
                     .changed()
                 {
+                    if let Some((_, job)) = &self.manual {
+                        job.cancel();
+                    }
                     player::cancel_writes();
                     ctx.forget_all_images();
                     self.login_id += 1;
@@ -1531,7 +1734,10 @@ impl App {
                     self.pending_audio = false;
                     self.load(ctx, false, false);
                 }
-                if ui.button("清空封面缓存").clicked() {
+                if ui
+                    .add_enabled(self.manual.is_none(), Button::new("清空封面缓存"))
+                    .clicked()
+                {
                     match self.artwork.clear() {
                         Ok(()) => {
                             ctx.forget_all_images();
@@ -1563,7 +1769,10 @@ impl App {
                     let (count, size) = player::usage();
                     self.status = format!("{count} 首完整音频，{:.1} MiB", size as f64 / 1048576.);
                 }
-                if ui.button("清空音频缓存").clicked() {
+                if ui
+                    .add_enabled(self.manual.is_none(), Button::new("清空音频缓存"))
+                    .clicked()
+                {
                     self.status = player::clear()
                         .map(|_| "音频缓存已清空".into())
                         .unwrap_or_else(|e| e);
@@ -1978,6 +2187,7 @@ impl eframe::App for App {
         eframe::set_value(storage, &format!("queue-{}", self.scope), &self.queue);
         eframe::set_value(storage, &format!("index-{}", self.scope), &self.index);
         eframe::set_value(storage, "multilingual-lyrics", &self.lyric_cache);
+        eframe::set_value(storage, "manual-marks", &self.marks);
         eframe::set_value(storage, "people", &self.saved_people);
         eframe::set_value(storage, "preferences", &self.prefs);
         eframe::set_value(storage, "snapshots", &self.cache);
@@ -2063,6 +2273,7 @@ impl eframe::App for App {
             self.load(ctx, false, false);
         }
         self.events(ctx);
+        self.poll_manual();
         let page = self.page();
         let eligible = match &page {
             Page::Mine | Page::Albums => true,

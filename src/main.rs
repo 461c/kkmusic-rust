@@ -3,6 +3,7 @@ mod api;
 mod artwork;
 #[cfg(windows)]
 mod desktop;
+mod manual_cache;
 mod model;
 mod player;
 mod ui;

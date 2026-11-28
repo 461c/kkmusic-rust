@@ -242,3 +242,11 @@ mod tests {
         assert!(p.join("saved.audio").exists());
     }
 }
+
+pub fn has_file(scope: u64, id: u64, quality: &str) -> bool {
+    cache_root()
+        .and_then(|root| {
+            fs::File::open(root.join(format!("{scope:016x}-{id}-{quality}.audio"))).ok()
+        })
+        .is_some_and(|file| Decoder::new(std::io::BufReader::new(file)).is_ok())
+}

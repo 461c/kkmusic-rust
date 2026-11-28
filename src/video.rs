@@ -126,6 +126,18 @@ impl Video {
             Ok(video)
         }
     }
+    pub fn toggle(&self) -> windows::core::Result<()> {
+        if let Some(player) = &self.player {
+            unsafe {
+                if player.GetState()? == MFP_MEDIAPLAYER_STATE_PLAYING {
+                    player.Pause()?;
+                } else {
+                    player.Play()?;
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn draw(&mut self, ui: &mut egui::Ui, rect: Rect) -> windows::core::Result<()> {
         unsafe {
             let Some(player) = &self.player else {
