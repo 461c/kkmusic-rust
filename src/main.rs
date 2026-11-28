@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod api;
+#[cfg(windows)]
+mod desktop;
 mod model;
 mod player;
 mod ui;

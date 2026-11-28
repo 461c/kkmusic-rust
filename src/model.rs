@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Song {
+    pub artists: Vec<Collection>,
+    pub record: Option<Collection>,
     pub id: u64,
     pub title: String,
     pub artist: String,
@@ -17,6 +20,13 @@ impl Song {
         Some(Self {
             id: v["id"].as_u64()?,
             title: v["name"].as_str()?.into(),
+            artists: artists
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Collection::parse)
+                .collect(),
+            record: album.and_then(Collection::parse),
             artist: artists
                 .and_then(Value::as_array)
                 .into_iter()
@@ -43,6 +53,8 @@ impl Song {
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Collection {
+    #[serde(default)]
+    pub update_time: u64,
     pub id: u64,
     pub title: String,
     pub cover: String,
@@ -50,6 +62,7 @@ pub struct Collection {
 impl Collection {
     pub fn parse(v: &Value) -> Option<Self> {
         Some(Self {
+            update_time: v["updateTime"].as_u64().unwrap_or(0),
             id: v["id"].as_u64()?,
             title: v["name"].as_str()?.into(),
             cover: v

@@ -18,6 +18,9 @@ enum Page {
     Mine,
     Playlist(Collection),
     Search(String),
+    SearchCards(String, u32),
+    Album(Collection),
+    Artist(Collection),
     Daily,
     Fm,
     Queue,
@@ -73,6 +76,8 @@ enum Job {
 }
 struct Event(Job, u64, Result<Payload, String>);
 pub struct App {
+    #[cfg(windows)]
+    desktop: Option<crate::desktop::Desktop>,
     prefs: Preferences,
     api: Api,
     session: String,
@@ -132,18 +137,24 @@ impl App {
             .storage
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
-        let api = Api::new(&prefs.base, String::new()).unwrap_or_else(|_| {
+        #[cfg(windows)]
+        let session = crate::desktop::session(&prefs.base);
+        #[cfg(not(windows))]
+        let session = String::new();
+        let api = Api::new(&prefs.base, session.clone()).unwrap_or_else(|_| {
             prefs.base.clear();
             Api::new("", String::new()).unwrap()
         });
         let (tx, rx) = mpsc::channel();
-        let scope = player::scope(&prefs.base, "");
+        let scope = player::scope(&prefs.base, &session);
         Self {
+            #[cfg(windows)]
+            desktop: crate::desktop::Desktop::new(ctx).ok(),
             endpoint: prefs.base.clone(),
             prefs,
             api,
             scope,
-            session: String::new(),
+            session,
             tx,
             rx,
             history: vec![Page::Explore("全部".into())],
@@ -237,7 +248,8 @@ impl App {
             let mut c = if more { old } else { Content::default() };
             match page {
                 Page::Explore(cat) => {
-                    let list = api.explore(&cat, c.offset)?;
+                    let list =
+                        api.explore(&cat, c.offset, c.covers.last().map_or(0, |p| p.update_time))?;
                     c.offset += list.len();
                     c.more = list.len() == 30 && !matches!(cat.as_str(), "推荐歌单" | "排行榜");
                     for p in list {
@@ -263,6 +275,9 @@ impl App {
                 }
                 Page::Mine => c.covers = api.library()?,
                 Page::Search(s) => c.songs = api.search(&s)?,
+                Page::SearchCards(s, k) => c.covers = api.search_cards(&s, k)?,
+                Page::Album(p) => c.songs = api.album(p.id)?,
+                Page::Artist(p) => c.songs = api.artist(p.id)?,
                 Page::Daily => c.songs = api.daily()?,
                 Page::Fm => c.songs = api.fm()?,
                 _ => {}
@@ -334,6 +349,11 @@ impl App {
     fn switch_account(&mut self, ctx: &Context, base: String, cookie: String) {
         match Api::new(&base, cookie.clone()) {
             Ok(api) => {
+                #[cfg(windows)]
+                if let Err(e) = crate::desktop::persist(&base, &cookie) {
+                    self.status = format!("无法更新 Windows 凭据：{e}");
+                    return;
+                }
                 self.api = api;
                 self.session = cookie;
                 self.prefs.base = base;
@@ -517,7 +537,14 @@ impl App {
             ui.add_space(14.);
         }
         if let Some(p) = open {
-            self.go(ctx, Page::Playlist(p));
+            self.go(
+                ctx,
+                match self.page() {
+                    Page::SearchCards(_, 10) => Page::Album(p),
+                    Page::SearchCards(_, 100) => Page::Artist(p),
+                    _ => Page::Playlist(p),
+                },
+            );
         }
     }
     fn songs(&mut self, ui: &mut Ui, ctx: &Context) {
@@ -528,6 +555,9 @@ impl App {
             &self.content.songs
         };
         let mut play = None;
+        let mut navigate = None;
+        let mut enqueue = None;
+        let mut remove = None;
         if !queue && !songs.is_empty() && ui.button("▶  播放全部").clicked() {
             play = Some(0);
         }
@@ -551,13 +581,76 @@ impl App {
                             {
                                 play = Some(i);
                             }
-                            ui.small(&song.artist);
+                            ui.horizontal_wrapped(|ui| {
+                                if song.artists.is_empty() {
+                                    ui.small(&song.artist);
+                                } else {
+                                    for a in &song.artists {
+                                        if ui.small_button(&a.title).clicked() {
+                                            navigate = Some(Page::Artist(a.clone()));
+                                        }
+                                    }
+                                }
+                            });
                         },
                     );
-                    ui.add_sized([w * 0.4, 32.], Label::new(&song.album).truncate());
+                    if ui
+                        .add_sized(
+                            [w * 0.28, 32.],
+                            Label::new(&song.album).truncate().sense(Sense::click()),
+                        )
+                        .clicked()
+                    {
+                        if let Some(a) = &song.record {
+                            navigate = Some(Page::Album(a.clone()));
+                        }
+                    }
                     ui.label(time(song.seconds));
+                    ui.menu_button("···", |ui| {
+                        if !queue && ui.button("下一首播放").clicked() {
+                            enqueue = Some((song.clone(), true));
+                            ui.close_menu();
+                        }
+                        if !queue && ui.button("加入队列").clicked() {
+                            enqueue = Some((song.clone(), false));
+                            ui.close_menu();
+                        }
+                        if queue && ui.button("移出队列").clicked() {
+                            remove = Some(i);
+                            ui.close_menu();
+                        }
+                    });
                 });
             });
+        }
+        if let Some(p) = navigate {
+            self.go(ctx, p);
+            return;
+        }
+        if let Some((song, next)) = enqueue {
+            let i = if next {
+                (self.index + 1).min(self.queue.len())
+            } else {
+                self.queue.len()
+            };
+            self.queue.insert(i, song);
+        }
+        if let Some(i) = remove {
+            self.queue.remove(i);
+            if i == self.index {
+                self.audio_id += 1;
+                self.pending_audio = false;
+                self.output = None;
+                self.lyrics.clear();
+                if !self.queue.is_empty() {
+                    self.play(ctx, i.min(self.queue.len() - 1));
+                } else {
+                    self.index = 0;
+                    self.duration = 0.;
+                }
+            } else if i < self.index {
+                self.index -= 1;
+            }
         }
         if let Some(i) = play {
             if !queue {
@@ -616,13 +709,12 @@ impl App {
                         "精品歌单",
                         "官方",
                         "排行榜",
-                        "华语",
+                        "欧美",
                         "流行",
                         "摇滚",
-                        "民谣",
+                        "说唱",
                         "电子",
-                        "轻音乐",
-                        "古典",
+                        "ACG",
                     ] {
                         if ui.selectable_label(cat == label, label).clicked() {
                             self.go(ctx, Page::Explore(label.into()));
@@ -643,13 +735,42 @@ impl App {
                     self.covers(ui, ctx);
                 }
             }
-            Page::Playlist(p) => {
+            Page::Playlist(p) | Page::Album(p) | Page::Artist(p) => {
                 ui.horizontal(|ui| {
                     cover(ui, &p.cover, vec2(160., 160.), !self.prefs.offline);
                     ui.heading(&p.title);
                 });
                 ui.add_space(16.);
                 self.songs(ui, ctx);
+            }
+            Page::Search(s) | Page::SearchCards(s, _) => {
+                ui.heading(format!("搜索「{s}」"));
+                let active = if let Page::SearchCards(_, k) = &page {
+                    *k
+                } else {
+                    1
+                };
+                ui.horizontal(|ui| {
+                    for (k, n) in [(1, "歌曲"), (1000, "歌单"), (10, "专辑"), (100, "歌手")]
+                    {
+                        if ui.selectable_label(k == active, n).clicked() {
+                            self.go(
+                                ctx,
+                                if k == 1 {
+                                    Page::Search(s.clone())
+                                } else {
+                                    Page::SearchCards(s.clone(), k)
+                                },
+                            );
+                        }
+                    }
+                });
+                ui.add_space(16.);
+                if active == 1 {
+                    self.songs(ui, ctx);
+                } else {
+                    self.covers(ui, ctx);
+                }
             }
             Page::Settings => self.settings(ui, ctx),
             other => {
@@ -998,6 +1119,32 @@ impl eframe::App for App {
         eframe::set_value(storage, "snapshots", &self.cache);
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        #[cfg(windows)]
+        while let Some(a) = self.desktop.as_ref().and_then(|d| d.next()) {
+            use crate::desktop::Action::*;
+            match a {
+                Play => self.toggle(ctx),
+                Previous => self.advance(ctx, -1, false),
+                Next => self.advance(ctx, 1, false),
+                Restore => crate::desktop::restore(ctx),
+                Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Minimize => {
+                    if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+                        crate::desktop::restore(ctx);
+                    } else {
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                    }
+                }
+                Louder | Quieter => {
+                    self.prefs.volume = (self.prefs.volume
+                        + if matches!(a, Louder) { 0.1 } else { -0.1 })
+                    .clamp(0., 1.);
+                    if let Some(s) = self.output.as_ref().and_then(|o| o.sink.as_ref()) {
+                        s.set_volume(self.prefs.volume);
+                    }
+                }
+            }
+        }
         ctx.set_theme(match self.prefs.theme.as_str() {
             "浅色" => ThemePreference::Light,
             "深色" => ThemePreference::Dark,

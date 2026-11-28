@@ -85,8 +85,13 @@ impl Api {
         }
         Ok(v)
     }
-    pub fn explore(&self, cat: &str, offset: usize) -> Result<Vec<Collection>> {
+    pub fn explore(&self, cat: &str, offset: usize, before: u64) -> Result<Vec<Collection>> {
         let (route, public, key) = match cat {
+            "精品歌单" => (
+                "/top/playlist/highquality",
+                "/playlist/highquality/list",
+                "playlists",
+            ),
             "排行榜" => ("/toplist", "/toplist", "list"),
             "推荐歌单" => ("/personalized", "/personalized/playlist", "result"),
             _ => ("/top/playlist", "/playlist/list", "playlists"),
@@ -95,7 +100,15 @@ impl Api {
             route,
             public,
             &[
-                ("cat", cat.into()),
+                (
+                    "cat",
+                    if cat == "精品歌单" {
+                        "全部".into()
+                    } else {
+                        cat.into()
+                    },
+                ),
+                ("before", before.to_string()),
                 ("order", "hot".into()),
                 ("limit", "30".into()),
                 ("offset", offset.to_string()),
@@ -157,6 +170,41 @@ impl Api {
                 Err(e)
             }
         })
+    }
+    pub fn search_cards(&self, query: &str, kind: u32) -> Result<Vec<Collection>> {
+        let key = if self.configured() { "keywords" } else { "s" };
+        let (field, count) = match kind {
+            10 => ("albums", "albumCount"),
+            100 => ("artists", "artistCount"),
+            1000 => ("playlists", "playlistCount"),
+            _ => return Err("搜索类型错误".into()),
+        };
+        let v = self.get(
+            "/cloudsearch",
+            "/search/get/web",
+            &[
+                (key, query.into()),
+                ("type", kind.to_string()),
+                ("limit", "50".into()),
+            ],
+        )?;
+        if v["result"][count] == 0 {
+            return Ok(vec![]);
+        }
+        collections(&v["result"][field])
+    }
+    pub fn album(&self, id: u64) -> Result<Vec<Song>> {
+        let v = self.get("/album", &format!("/album/{id}"), &[("id", id.to_string())])?;
+        songs(v.get("songs").unwrap_or(&v["album"]["songs"]))
+    }
+    pub fn artist(&self, id: u64) -> Result<Vec<Song>> {
+        songs(
+            &self.get(
+                "/artists",
+                &format!("/artist/{id}"),
+                &[("id", id.to_string())],
+            )?["hotSongs"],
+        )
     }
     pub fn daily(&self) -> Result<Vec<Song>> {
         songs(&self.get("/recommend/songs", "", &[])?["data"]["dailySongs"])
