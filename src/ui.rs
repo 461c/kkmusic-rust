@@ -58,6 +58,8 @@ struct Preferences {
     base: String,
     quality: String,
     theme: String,
+    lyric_size: f32,
+    floating: bool,
     volume: f32,
     cache: bool,
     offline: bool,
@@ -70,6 +72,8 @@ impl Default for Preferences {
             base: String::new(),
             quality: "exhigh".into(),
             theme: "自动".into(),
+            lyric_size: 28.,
+            floating: true,
             volume: 0.7,
             cache: true,
             offline: false,
@@ -120,6 +124,7 @@ pub struct App {
     output: Option<Output>,
     duration: f32,
     lyrics: Vec<(f32, String)>,
+    lyric_cache: HashMap<(u64, u64), String>,
     show_lyrics: bool,
     tab: usize,
     qr: Option<(String, qrcode::QrCode)>,
@@ -169,6 +174,24 @@ impl App {
         });
         let (tx, rx) = mpsc::channel();
         let scope = player::scope(&prefs.base, &session);
+        let queue: Vec<Song> = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, &format!("queue-{scope}")))
+            .unwrap_or_default();
+        let index: usize = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, &format!("index-{scope}")))
+            .unwrap_or_default();
+        let index = index.min(queue.len().saturating_sub(1));
+        let lyric_cache: HashMap<(u64, u64), String> = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, "lyrics"))
+            .unwrap_or_default();
+        let restored = queue.get(index);
+        let lyrics = restored
+            .and_then(|s| lyric_cache.get(&(scope, s.id)))
+            .map_or_else(Vec::new, |s| lrc(s));
+        let duration = restored.map_or(0., |s| s.seconds);
         Self {
             #[cfg(windows)]
             desktop: crate::desktop::Desktop::new(ctx).ok(),
@@ -194,11 +217,12 @@ impl App {
             pending_audio: false,
             status: String::new(),
             search: String::new(),
-            queue: vec![],
-            index: 0,
+            queue,
+            index,
             output: None,
-            duration: 0.,
-            lyrics: vec![],
+            duration,
+            lyrics,
+            lyric_cache,
             show_lyrics: false,
             tab: 0,
             qr: None,
@@ -372,7 +396,10 @@ impl App {
         self.audio_id += 1;
         self.pending_audio = true;
         self.status.clear();
-        self.lyrics.clear();
+        self.lyrics = self
+            .lyric_cache
+            .get(&(self.scope, song.id))
+            .map_or_else(Vec::new, |s| lrc(s));
         self.duration = song.seconds;
         if let Some(out) = &mut self.output {
             out.sink.take();
@@ -513,7 +540,12 @@ impl App {
                         _ => {}
                     }
                 }
-                Ok(Payload::Lyrics(s)) => self.lyrics = lrc(&s),
+                Ok(Payload::Lyrics(s)) if !s.is_empty() => {
+                    self.lyrics = lrc(&s);
+                    if let Some(song) = self.queue.get(self.index) {
+                        self.lyric_cache.insert((self.scope, song.id), s);
+                    }
+                }
                 Ok(Payload::Qr(key, url)) => match qrcode::QrCode::new(url) {
                     Ok(code) => {
                         self.qr = Some((key, code));
@@ -1157,6 +1189,8 @@ impl App {
                 }
             }
             2 => {
+                ui.checkbox(&mut self.prefs.floating, "悬浮播放器");
+                ui.add(Slider::new(&mut self.prefs.lyric_size, 18.0..=52.0).text("歌词字号"));
                 ui.label("外观");
                 ui.horizontal(|ui| {
                     for mode in ["自动", "浅色", "深色"] {
@@ -1220,14 +1254,21 @@ impl App {
             .as_ref()
             .and_then(|o| o.sink.as_ref())
             .is_some_and(|s| !s.is_paused() && !s.empty());
-        let w = ctx.screen_rect().width().min(932.) - 32.;
+        let w = if self.prefs.floating {
+            ctx.screen_rect().width().min(932.) - 32.
+        } else {
+            ctx.screen_rect().width()
+        };
         Area::new("player".into())
-            .anchor(Align2::CENTER_BOTTOM, [0., -14.])
+            .anchor(
+                Align2::CENTER_BOTTOM,
+                [0., if self.prefs.floating { -14. } else { 0. }],
+            )
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(ctx.style().visuals.extreme_bg_color.gamma_multiply(0.96))
-                    .corner_radius(12)
+                    .corner_radius(if self.prefs.floating { 12 } else { 0 })
                     .inner_margin(Margin::symmetric(16, 8))
                     .stroke(Stroke::new(
                         1_f32,
@@ -1354,11 +1395,13 @@ impl App {
                     for (i, (t, line)) in self.lyrics.iter().enumerate() {
                         let active = current == Some(i);
                         let r = ui.add(
-                            Label::new(RichText::new(line).size(30.).color(if active {
-                                ui.visuals().strong_text_color()
-                            } else {
-                                ui.visuals().weak_text_color()
-                            }))
+                            Label::new(RichText::new(line).size(self.prefs.lyric_size).color(
+                                if active {
+                                    ui.visuals().strong_text_color()
+                                } else {
+                                    ui.visuals().weak_text_color()
+                                },
+                            ))
                             .sense(Sense::click()),
                         );
                         if active {
@@ -1506,6 +1549,9 @@ fn qr(ui: &mut Ui, code: &qrcode::QrCode) {
 }
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, &format!("queue-{}", self.scope), &self.queue);
+        eframe::set_value(storage, &format!("index-{}", self.scope), &self.index);
+        eframe::set_value(storage, "lyrics", &self.lyric_cache);
         eframe::set_value(storage, "people", &self.saved_people);
         eframe::set_value(storage, "preferences", &self.prefs);
         eframe::set_value(storage, "snapshots", &self.cache);

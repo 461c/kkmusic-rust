@@ -17,16 +17,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
       - run: cargo build --locked --release
+      - name: Provide software OpenGL on the Windows runner
+        uses: ssciwr/setup-mesa-dist-win@2dfeaebfa514f74c2b8cd8d27108c31486d33e72
       - name: Smoke test native window
         shell: pwsh
         run: |
-          $app = Start-Process ./target/release/kkmusic-rust.exe -PassThru
+          $startupLog = Join-Path $env:RUNNER_TEMP "kkmusic-startup.log"
+          $app = Start-Process ./target/release/kkmusic-rust.exe -PassThru -RedirectStandardError $startupLog
           try {
             $deadline = (Get-Date).AddSeconds(45)
             do {
               Start-Sleep -Milliseconds 500
               $app.Refresh()
-              if ($app.HasExited) { throw "Client quit during startup ($($app.ExitCode))" }
+              if ($app.HasExited) { Get-Content $startupLog; throw "Client quit during startup ($($app.ExitCode))" }
             } until ($app.MainWindowHandle -ne 0 -or (Get-Date) -gt $deadline)
             if ($app.MainWindowHandle -eq 0) { throw "No application window appeared" }
           } finally {
