@@ -6,6 +6,8 @@ mod desktop;
 mod model;
 mod player;
 mod ui;
+#[cfg(windows)]
+mod video;
 use eframe::egui;
 fn main() -> eframe::Result<()> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap();

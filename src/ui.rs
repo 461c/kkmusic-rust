@@ -23,6 +23,7 @@ enum Page {
     Search(String),
     SearchCards(String, u32),
     Album(Collection),
+    Video(u64, String),
     Artist(Collection),
     Daily,
     Fm,
@@ -93,6 +94,7 @@ impl Default for Preferences {
 }
 enum Payload {
     Page(Content),
+    Video(String),
     Audio(std::sync::Arc<[u8]>),
     Lyrics(LyricText),
     Qr(String, String),
@@ -111,6 +113,10 @@ struct Event(Job, u64, Result<Payload, String>);
 pub struct App {
     #[cfg(windows)]
     desktop: Option<crate::desktop::Desktop>,
+    #[cfg(windows)]
+    parent: Option<isize>,
+    #[cfg(windows)]
+    video: Option<crate::video::Video>,
     prefs: Preferences,
     artwork: std::sync::Arc<crate::artwork::Artwork>,
     api: Api,
@@ -233,6 +239,10 @@ impl App {
         Self {
             #[cfg(windows)]
             desktop: crate::desktop::Desktop::new(ctx).ok(),
+            #[cfg(windows)]
+            parent: crate::video::parent(cc),
+            #[cfg(windows)]
+            video: None,
             artwork,
             endpoint: prefs.base.clone(),
             prefs,
@@ -319,6 +329,10 @@ impl App {
         self.load(ctx, false, false);
     }
     fn load(&mut self, ctx: &Context, more: bool, force: bool) {
+        #[cfg(windows)]
+        {
+            self.video = None;
+        }
         self.page_id += 1;
         self.loading = false;
         self.status.clear();
@@ -345,6 +359,13 @@ impl App {
             return;
         }
         if matches!(page, Page::Mine) && self.session.is_empty() {
+            return;
+        }
+        if let Page::Video(id, _) = page {
+            self.loading = true;
+            self.task(ctx, Job::Page, self.page_id, move |a| {
+                a.mv_url(id).map(Payload::Video)
+            });
             return;
         }
         let old = self.content.clone();
@@ -554,6 +575,28 @@ impl App {
                 self.pending_audio = false;
             }
             match r {
+                Ok(Payload::Video(url)) => {
+                    #[cfg(windows)]
+                    if let Some(parent) = self.parent {
+                        match crate::video::Video::open(parent, &url, self.prefs.volume) {
+                            Ok(video) => {
+                                self.audio_id += 1;
+                                self.pending_audio = false;
+                                if let Some(s) = self.output.as_ref().and_then(|o| o.sink.as_ref())
+                                {
+                                    s.pause();
+                                }
+                                self.video = Some(video);
+                            }
+                            Err(e) => self.status = e.to_string(),
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = url;
+                        self.status = "MV 播放需要 Windows".into();
+                    }
+                }
                 Ok(Payload::Changed(fav)) => {
                     if let (Some((id, like)), Some(ids)) = (fav, &mut self.favorite_ids) {
                         if like {
@@ -779,6 +822,7 @@ impl App {
                 match self.page() {
                     Page::SearchCards(_, 10) | Page::Albums => Page::Album(p),
                     Page::SearchCards(_, 100) => Page::Artist(p),
+                    Page::SearchCards(_, 1004) => Page::Video(p.id, p.title),
                     _ => Page::Playlist(p),
                 },
             );
@@ -872,6 +916,10 @@ impl App {
                     }
                     ui.label(time(song.seconds));
                     ui.menu_button("···", |ui| {
+                        if song.mv > 0 && ui.button("观看 MV").clicked() {
+                            navigate = Some(Page::Video(song.mv, song.title.clone()));
+                            ui.close_menu();
+                        }
                         if !self.session.is_empty() && !self.prefs.offline && !self.change_busy {
                             if let Some(ids) = &self.favorite_ids {
                                 let liked = ids.contains(&song.id);
@@ -1172,8 +1220,13 @@ impl App {
                     1
                 };
                 ui.horizontal(|ui| {
-                    for (k, n) in [(1, "歌曲"), (1000, "歌单"), (10, "专辑"), (100, "歌手")]
-                    {
+                    for (k, n) in [
+                        (1, "歌曲"),
+                        (1000, "歌单"),
+                        (10, "专辑"),
+                        (100, "歌手"),
+                        (1004, "MV"),
+                    ] {
                         if ui.selectable_label(k == active, n).clicked() {
                             self.go(
                                 ctx,
@@ -2067,7 +2120,30 @@ impl eframe::App for App {
                     .inner_margin(Margin::symmetric(44, 20)),
             )
             .show(ctx, |ui| {
-                if self.show_lyrics {
+                if let Page::Video(_, title) = self.page() {
+                    ui.heading(title);
+                    let w = ui.available_width();
+                    let h = (w * 9. / 16.).min((ui.available_height() - 64.).max(1.));
+                    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                    ui.painter().rect_filled(rect, 0., Color32::BLACK);
+                    #[cfg(windows)]
+                    if let Some(v) = &mut self.video {
+                        if let Err(e) = v.draw(ui, rect) {
+                            self.status = e.to_string();
+                        }
+                    }
+                    if self.loading {
+                        ui.spinner();
+                    }
+                    if self.prefs.offline {
+                        ui.label("纪念模式已暂停在线视频");
+                    } else if !self.status.is_empty() {
+                        ui.label(&self.status);
+                        if ui.button("重试").clicked() {
+                            self.load(ctx, false, true);
+                        }
+                    }
+                } else if self.show_lyrics {
                     self.lyrics_page(ui, ctx);
                 } else {
                     ScrollArea::vertical().id_salt(self.key()).show(ui, |ui| {
@@ -2084,7 +2160,7 @@ impl eframe::App for App {
                     });
                 }
             });
-        if !self.show_lyrics {
+        if !self.show_lyrics && !matches!(self.page(), Page::Video(..)) {
             self.player(ctx);
         }
         ctx.request_repaint_after(Duration::from_millis(

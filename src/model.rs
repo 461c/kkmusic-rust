@@ -4,6 +4,7 @@ use serde_json::Value;
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Song {
+    pub mv: u64,
     pub artists: Vec<Collection>,
     pub record: Option<Collection>,
     pub id: u64,
@@ -20,6 +21,11 @@ impl Song {
         Some(Self {
             id: v["id"].as_u64()?,
             title: v["name"].as_str()?.into(),
+            mv: v
+                .get("mv")
+                .or_else(|| v.get("mvid"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             artists: artists
                 .and_then(Value::as_array)
                 .into_iter()
@@ -74,6 +80,7 @@ impl Collection {
             cover: v
                 .get("coverImgUrl")
                 .or_else(|| v.get("picUrl"))
+                .or_else(|| v.get("cover"))
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .into(),

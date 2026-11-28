@@ -120,6 +120,7 @@ impl Api {
                     "/likelist" => c.likelist(&q).await,
                     "/recommend/songs" => c.recommend_songs(&q).await,
                     "/personal_fm" => c.personal_fm(&q).await,
+                    "/mv/url" => c.mv_url(&q).await,
                     "/song/url/v1" => c.song_url_v1(&q).await,
                     _ => return Err("未知接口".to_owned()),
                 }
@@ -245,6 +246,7 @@ impl Api {
             10 => ("albums", "albumCount"),
             100 => ("artists", "artistCount"),
             1000 => ("playlists", "playlistCount"),
+            1004 => ("mvs", "mvCount"),
             _ => return Err("搜索类型错误".into()),
         };
         let v = self.get(
@@ -260,6 +262,21 @@ impl Api {
             return Ok(vec![]);
         }
         collections(&v["result"][field])
+    }
+    pub fn mv_url(&self, id: u64) -> Result<String> {
+        let v = self.get(
+            "/mv/url",
+            "",
+            &[("id", id.to_string()), ("r", "1080".into())],
+        )?;
+        let u = v["data"]["url"]
+            .as_str()
+            .ok_or("当前 MV 没有可用播放地址")?;
+        let parsed = reqwest::Url::parse(u).map_err(|_| "视频地址无效")?;
+        if !matches!(parsed.scheme(), "https" | "http") {
+            return Err("视频地址无效".into());
+        }
+        Ok(u.into())
     }
     pub fn album(&self, id: u64) -> Result<Vec<Song>> {
         let v = self.get("/album", &format!("/album/{id}"), &[("id", id.to_string())])?;

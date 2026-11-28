@@ -27,3 +27,6 @@ winresource = "0.1"
 global-hotkey = "0.7"
 tray-icon = { version = "0.21", default-features = false }
 keyring = { version = "3", features = ["windows-native"] }
+libloading = "0.8"
+raw-window-handle = "0.6"
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_UI_WindowsAndMessaging"] }
