@@ -118,16 +118,28 @@ pub fn restore(ctx: &Context) {
     ctx.send_viewport_cmd(ViewportCommand::Focus);
 }
 pub fn session(base: &str) -> String {
-    keyring::Entry::new("KKMusic Rust", base)
-        .ok()
-        .and_then(|k| k.get_password().ok())
-        .unwrap_or_default()
+    keyring::Entry::new(
+        "KKMusic Rust",
+        if base.is_empty() {
+            "music.163.com"
+        } else {
+            base
+        },
+    )
+    .ok()
+    .and_then(|k| k.get_password().ok())
+    .unwrap_or_default()
 }
 pub fn persist(base: &str, value: &str) -> Result<(), String> {
-    if base.is_empty() {
-        return Ok(());
-    }
-    let entry = keyring::Entry::new("KKMusic Rust", base).map_err(|e| e.to_string())?;
+    let entry = keyring::Entry::new(
+        "KKMusic Rust",
+        if base.is_empty() {
+            "music.163.com"
+        } else {
+            base
+        },
+    )
+    .map_err(|e| e.to_string())?;
     if value.is_empty() {
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),

@@ -12,6 +12,7 @@ fn main() -> eframe::Result<()> {
         "YesPlayMusic",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
+                .with_decorations(!cfg!(windows))
                 .with_app_id("kkmusic-rust")
                 .with_icon(icon)
                 .with_inner_size([1440., 840.])

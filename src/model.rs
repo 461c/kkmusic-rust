@@ -54,6 +54,10 @@ impl Song {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Collection {
     #[serde(default)]
+    pub owner: u64,
+    #[serde(default)]
+    pub liked: bool,
+    #[serde(default)]
     pub update_time: u64,
     pub id: u64,
     pub title: String,
@@ -62,6 +66,8 @@ pub struct Collection {
 impl Collection {
     pub fn parse(v: &Value) -> Option<Self> {
         Some(Self {
+            owner: v["creator"]["userId"].as_u64().unwrap_or(0),
+            liked: v["specialType"] == 5,
             update_time: v["updateTime"].as_u64().unwrap_or(0),
             id: v["id"].as_u64()?,
             title: v["name"].as_str()?.into(),
@@ -121,5 +127,61 @@ mod tests {
             let s = Song::parse(&v).unwrap();
             assert_eq!((s.album, s.artist, s.seconds), ("b".into(), "c".into(), 2.));
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct Person {
+    pub id: u64,
+    pub name: String,
+    pub avatar: String,
+    pub bio: String,
+}
+impl Person {
+    pub fn parse(v: &Value) -> Option<Self> {
+        Some(Self {
+            id: v["userId"].as_u64()?,
+            name: v["nickname"].as_str()?.to_owned(),
+            avatar: v["avatarUrl"].as_str().unwrap_or_default().into(),
+            bio: v["signature"].as_str().unwrap_or_default().into(),
+        })
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Activity {
+    pub id: u64,
+    pub time: i64,
+    pub text: String,
+    pub images: Vec<String>,
+    pub missing: bool,
+}
+impl Activity {
+    pub fn parse(v: &Value) -> Option<Self> {
+        let body: Value = serde_json::from_str(v["json"].as_str()?).ok()?;
+        Some(Self {
+            id: v["id"].as_u64()?,
+            time: v["eventTime"].as_i64()?,
+            text: [
+                body["msg"].as_str(),
+                body["song"]["name"].as_str(),
+                body["resource"]["title"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n"),
+            images: v["pics"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| {
+                    p["originUrl"]
+                        .as_str()
+                        .or(p["squareUrl"].as_str())
+                        .map(str::to_owned)
+                })
+                .collect(),
+            missing: false,
+        })
     }
 }

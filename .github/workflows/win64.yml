@@ -1,10 +1,13 @@
 name: Windows x64
 on:
   push:
-    branches: [master, main]
+    branches: [master]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
+concurrency:
+  group: win64-build
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: windows-2022
@@ -14,6 +17,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
       - run: cargo build --locked --release
+      - name: Smoke test native window
+        shell: pwsh
+        run: |
+          $app = Start-Process ./target/release/kkmusic-rust.exe -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(45)
+            do {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw "Client quit during startup ($($app.ExitCode))" }
+            } until ($app.MainWindowHandle -ne 0 -or (Get-Date) -gt $deadline)
+            if ($app.MainWindowHandle -eq 0) { throw "No application window appeared" }
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id }
+          }
       - name: Build installer
         shell: pwsh
         run: |
@@ -29,3 +47,27 @@ jobs:
             dist/*.exe
             target/release/kkmusic-rust.exe
           if-no-files-found: error
+      - name: Publish installer to win64
+        if: github.ref == 'refs/heads/master'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          destination="$RUNNER_TEMP/kkmusic-artifacts"
+          if git ls-remote --exit-code origin refs/heads/win64 >/dev/null; then
+            git fetch origin refs/heads/win64
+            git worktree add --detach "$destination" FETCH_HEAD
+          else
+            git worktree add --detach "$destination" HEAD
+            git -C "$destination" switch --orphan win64
+          fi
+          cp dist/KKMusic-Rust-x64-Setup.exe "$destination/"
+          (cd "$destination" && sha256sum KKMusic-Rust-x64-Setup.exe > SHA256SUMS)
+          echo "$GITHUB_SHA" > "$destination/source-commit.txt"
+          git -C "$destination" add KKMusic-Rust-x64-Setup.exe SHA256SUMS source-commit.txt
+          if ! git -C "$destination" diff --cached --quiet; then
+            git -C "$destination" commit -m "Windows installer from $GITHUB_SHA"
+            [ "$(git ls-remote origin refs/heads/master | cut -f1)" = "$GITHUB_SHA" ] || exit 0
+            git -C "$destination" push origin HEAD:refs/heads/win64
+          fi

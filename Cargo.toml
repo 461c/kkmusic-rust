@@ -6,6 +6,8 @@ license = "MIT"
 description = "Native Rust music client for Windows"
 
 [dependencies]
+ncm-api-rs = "0.1.0"
+tokio = {version="1", features=["rt-multi-thread","time"]}
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "persistence", "x11"] }
 egui_extras = { version = "0.31", features = ["http", "image"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }

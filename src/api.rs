@@ -1,4 +1,4 @@
-use crate::model::{Collection, Song};
+use crate::model::{Activity, Collection, Person, Song};
 use reqwest::blocking::Client;
 use serde_json::Value;
 use std::{io::Read, sync::Arc, time::Duration};
@@ -6,6 +6,8 @@ use std::{io::Read, sync::Arc, time::Duration};
 type Result<T> = std::result::Result<T, String>;
 #[derive(Clone)]
 pub struct Api {
+    native: ncm_api_rs::ApiClient,
+    runtime: Arc<tokio::runtime::Runtime>,
     http: Client,
     media: Client,
     base: String,
@@ -39,6 +41,14 @@ impl Api {
                 .map_err(|e| e.to_string())
         };
         Ok(Self {
+            native: ncm_api_rs::ApiClient::new((!session.is_empty()).then(|| session.clone())),
+            runtime: Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?,
+            ),
             http: client()?,
             media: client()?,
             base: base.into(),
@@ -51,7 +61,7 @@ impl Api {
     fn get(&self, route: &str, public: &str, params: &[(&str, String)]) -> Result<Value> {
         let custom = self.configured();
         if !custom && public.is_empty() {
-            return Err("请在「设置 → 其它」配置网易云音乐 API 服务".into());
+            return self.native_request(route, params);
         }
         let url = if custom {
             format!("{}{route}", self.base)
@@ -59,7 +69,7 @@ impl Api {
             format!("https://music.163.com/api{public}")
         };
         let mut req = self.http.get(url).query(params);
-        if custom && !self.session.is_empty() {
+        if !self.session.is_empty() {
             req = req.header("Cookie", self.session.as_str());
         }
         if !custom {
@@ -84,6 +94,62 @@ impl Api {
             }
         }
         Ok(v)
+    }
+    fn native_request(&self, route: &str, params: &[(&str, String)]) -> Result<Value> {
+        let q = params
+            .iter()
+            .fold(ncm_api_rs::Query::new(), |q, (k, v)| q.param(k, v));
+        let c = &self.native;
+        self.runtime.block_on(async {
+            let request = async {
+                match route {
+                    "/login/qr/key" => c.login_qr_key(&q).await,
+                    "/login/qr/create" => c.login_qr_create(&q).await,
+                    "/login/qr/check" => c.login_qr_check(&q).await,
+                    "/login/status" => c.login_status(&q).await,
+                    "/user/playlist" => c.user_playlist(&q).await,
+                    "/user/detail" => c.user_detail(&q).await,
+                    "/user/event" => c.user_event(&q).await,
+                    "/user/record" => c.user_record(&q).await,
+                    "/user/follows" => c.user_follows(&q).await,
+                    "/user/followeds" => c.user_followeds(&q).await,
+                    "/album/sublist" => c.album_sublist(&q).await,
+                    "/like" => c.like(&q).await,
+                    "/likelist" => c.likelist(&q).await,
+                    "/recommend/songs" => c.recommend_songs(&q).await,
+                    "/personal_fm" => c.personal_fm(&q).await,
+                    "/song/url/v1" => c.song_url_v1(&q).await,
+                    _ => return Err("未知接口".to_owned()),
+                }
+                .map_err(|e| e.to_string())
+            };
+            let r = tokio::time::timeout(Duration::from_secs(30), request)
+                .await
+                .map_err(|_| "连接超时")??;
+            let mut v = r.body;
+            if let Some(code) = v["code"].as_i64() {
+                if code != 200 && !(800..=803).contains(&code) {
+                    return Err(format!(
+                        "{}（{code}）",
+                        v["msg"].as_str().unwrap_or("请求失败")
+                    ));
+                }
+            }
+            match route {
+                "/login/qr/key" | "/login/status" => Ok(serde_json::json!({"data":v})),
+                "/login/qr/check" => {
+                    v["cookie"] = r
+                        .cookie
+                        .iter()
+                        .filter_map(|c| c.split(';').next())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                        .into();
+                    Ok(v)
+                }
+                _ => Ok(v),
+            }
+        })
     }
     pub fn explore(&self, cat: &str, offset: usize, before: u64) -> Result<Vec<Collection>> {
         let (route, public, key) = match cat {
@@ -221,19 +287,12 @@ impl Api {
         Ok(v["lrc"]["lyric"].as_str().unwrap_or_default().into())
     }
     pub fn audio(&self, id: u64, quality: &str) -> Result<Vec<u8>> {
-        let url = if self.configured() {
-            let v = self.get(
-                "/song/url/v1",
-                "",
-                &[("id", id.to_string()), ("level", quality.into())],
-            )?;
-            v["data"][0]["url"]
-                .as_str()
-                .ok_or_else(|| "当前歌曲没有可用音源".to_owned())?
-                .to_owned()
-        } else {
-            format!("https://music.163.com/song/media/outer/url?id={id}.mp3")
-        };
+        let v = self.get(
+            "/song/url/v1",
+            "",
+            &[("id", id.to_string()), ("level", quality.into())],
+        )?;
+        let url = v["data"][0]["url"].as_str().ok_or("当前歌曲没有可用音源")?;
         let response = self
             .media
             .get(url.replacen("http://", "https://", 1))
@@ -273,11 +332,15 @@ impl Api {
             v["cookie"].as_str().unwrap_or_default().into(),
         ))
     }
-    pub fn library(&self) -> Result<Vec<Collection>> {
-        let status = self.get("/login/status", "", &[("timestamp", stamp())])?;
-        let id = status["data"]["profile"]["userId"]
-            .as_u64()
-            .ok_or("请先扫码登录")?;
+    pub fn me(&self) -> Result<Person> {
+        let v = self.get("/login/status", "", &[("timestamp", stamp())])?;
+        Person::parse(&v["data"]["profile"]).ok_or("请先扫码登录".into())
+    }
+    pub fn person(&self, id: u64) -> Result<Person> {
+        let v = self.get("/user/detail", "", &[("uid", id.to_string())])?;
+        Person::parse(&v["profile"]).ok_or("用户资料不可用".into())
+    }
+    pub fn user_playlists(&self, id: u64) -> Result<Vec<Collection>> {
         collections(
             &self.get(
                 "/user/playlist",
@@ -285,6 +348,69 @@ impl Api {
                 &[("uid", id.to_string()), ("limit", "1000".into())],
             )?["playlist"],
         )
+    }
+    pub fn albums(&self) -> Result<Vec<Collection>> {
+        collections(&self.get("/album/sublist", "", &[("limit", "1000".into())])?["data"])
+    }
+    pub fn activity(&self, id: u64, last: i64) -> Result<(Vec<Activity>, bool, i64)> {
+        let v = self.get(
+            "/user/event",
+            "",
+            &[
+                ("uid", id.to_string()),
+                ("limit", "30".into()),
+                ("lasttime", last.to_string()),
+            ],
+        )?;
+        let rows = v["events"]
+            .as_array()
+            .ok_or("动态暂不可用")?
+            .iter()
+            .filter_map(Activity::parse)
+            .collect();
+        Ok((
+            rows,
+            v["more"].as_bool().unwrap_or(false),
+            v["lasttime"].as_i64().unwrap_or(-1),
+        ))
+    }
+    pub fn follows(&self, id: u64, fans: bool, offset: usize) -> Result<Vec<Person>> {
+        let (route, key) = if fans {
+            ("/user/followeds", "followeds")
+        } else {
+            ("/user/follows", "follow")
+        };
+        let v = self.get(
+            route,
+            "",
+            &[
+                ("uid", id.to_string()),
+                ("limit", "30".into()),
+                ("offset", offset.to_string()),
+            ],
+        )?;
+        Ok(v[key]
+            .as_array()
+            .ok_or("用户列表暂不可用")?
+            .iter()
+            .filter_map(Person::parse)
+            .collect())
+    }
+    pub fn rankings(&self, id: u64, all: bool) -> Result<Vec<Song>> {
+        let v = self.get(
+            "/user/record",
+            "",
+            &[
+                ("uid", id.to_string()),
+                ("type", (if all { 0 } else { 1 }).to_string()),
+            ],
+        )?;
+        Ok(v[if all { "allData" } else { "weekData" }]
+            .as_array()
+            .ok_or("排行不可用或未公开")?
+            .iter()
+            .filter_map(|r| Song::parse(&r["song"]))
+            .collect())
     }
 }
 fn stamp() -> String {
@@ -307,4 +433,49 @@ fn songs(v: &Value) -> Result<Vec<Song>> {
         .iter()
         .filter_map(Song::parse)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Write, net::TcpListener};
+    #[test]
+    fn custom_service_receives_cookie_and_bounded_playlist_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 8192];
+            let n = socket.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..n]);
+            assert!(request.starts_with("GET /playlist/detail?") && request.contains("n=50"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("cookie: example=value"));
+            let body = r#"{"code":200,"playlist":{"tracks":[{"id":42,"name":"曲目","ar":[],"dt":5000}],"trackIds":[{"id":42},{"id":43}]}}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let api = Api::new(&format!("http://{addr}"), "example=value".into()).unwrap();
+        let (tracks, ids) = api.playlist(7).unwrap();
+        assert_eq!(ids, [42, 43]);
+        assert_eq!(tracks[0].seconds, 5.);
+        server.join().unwrap();
+    }
+    #[test]
+    fn qr_url_is_generated_locally() {
+        let api = Api::new("", String::new()).unwrap();
+        let v = api
+            .get("/login/qr/create", "", &[("key", "fixture".into())])
+            .unwrap();
+        assert_eq!(
+            v["data"]["qrurl"],
+            "https://music.163.com/login?codekey=fixture"
+        );
+    }
 }
