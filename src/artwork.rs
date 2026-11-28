@@ -1,0 +1,193 @@
+use directories::ProjectDirs;
+use eframe::egui::{
+    self,
+    load::{Bytes, BytesLoadResult, BytesLoader, BytesPoll, LoadError},
+};
+use std::{
+    collections::HashMap,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io::{Read, Write},
+    path::PathBuf,
+    sync::{mpsc, Arc, Mutex},
+    time::Duration,
+};
+
+type Cached = Option<Result<Arc<[u8]>, String>>;
+#[derive(Default)]
+struct State {
+    entries: HashMap<String, Cached>,
+    generation: u64,
+}
+struct Job {
+    key: String,
+    url: String,
+    scope: u64,
+    online: bool,
+    generation: u64,
+    ctx: egui::Context,
+}
+pub struct Artwork {
+    state: Arc<Mutex<State>>,
+    sender: mpsc::Sender<Job>,
+}
+fn root() -> Option<PathBuf> {
+    Some(
+        ProjectDirs::from("org", "kkmusic", "kkmusic-rust")?
+            .cache_dir()
+            .join("covers"),
+    )
+}
+fn path(scope: u64, url: &str) -> Option<PathBuf> {
+    let mut h = DefaultHasher::new();
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    if let Some(host) = parsed.host_str() {
+        if host.ends_with(".music.126.net") {
+            parsed.set_host(Some("music.126.net")).ok()?;
+        }
+    }
+    parsed.as_str().hash(&mut h);
+    Some(root()?.join(format!("{scope:016x}-{:016x}", h.finish())))
+}
+fn download(http: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> {
+    let r = http
+        .get(url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| e.without_url().to_string())?;
+    let mut bytes = vec![];
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    r.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > LIMIT || image::guess_format(&bytes).is_err() {
+        return Err("无法读取封面".into());
+    }
+    Ok(bytes)
+}
+impl Artwork {
+    pub fn new() -> Arc<Self> {
+        let state = Arc::new(Mutex::new(State::default()));
+        let (tx, rx) = mpsc::channel::<Job>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..3 {
+            let (rx, state) = (rx.clone(), state.clone());
+            std::thread::spawn(move || {
+                let http = reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(20))
+                    .build();
+                loop {
+                    let job = match rx.lock().unwrap().recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    };
+                    if state.lock().unwrap().generation != job.generation {
+                        continue;
+                    }
+                    let file = path(job.scope, &job.url);
+                    let cached = file.as_ref().and_then(|p| fs::read(p).ok());
+                    let hit = cached.is_some();
+                    let data = match cached {
+                        Some(bytes) => Ok(bytes),
+                        None if !job.online => Err("封面尚未缓存".into()),
+                        None => http
+                            .as_ref()
+                            .map_err(|e| e.to_string())
+                            .and_then(|c| download(c, &job.url)),
+                    };
+                    let mut state = state.lock().unwrap();
+                    if state.generation != job.generation || !state.entries.contains_key(&job.key) {
+                        continue;
+                    }
+                    if !hit {
+                        if let (Ok(bytes), Some(p)) = (&data, file) {
+                            if let Some(dir) = p.parent() {
+                                if fs::create_dir_all(dir).is_ok() {
+                                    if let Ok(mut f) = tempfile::NamedTempFile::new_in(dir) {
+                                        if f.write_all(bytes).is_ok() {
+                                            let _ = f.persist(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    state.entries.insert(job.key, Some(data.map(Arc::from)));
+                    drop(state);
+                    job.ctx.request_repaint();
+                }
+            });
+        }
+        Arc::new(Self { state, sender: tx })
+    }
+    pub fn clear(&self) -> Result<(), String> {
+        let mut s = self.state.lock().unwrap();
+        s.entries.clear();
+        s.generation += 1;
+        if let Some(p) = root() {
+            if p.exists() {
+                fs::remove_dir_all(p).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+}
+impl BytesLoader for Artwork {
+    fn id(&self) -> &str {
+        "kkmusic.artwork"
+    }
+    fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
+        let mut parts = uri
+            .strip_prefix("kkart://")
+            .ok_or(LoadError::NotSupported)?
+            .splitn(3, '/');
+        let scope = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or(LoadError::NotSupported)?;
+        let online = parts.next() == Some("online");
+        let url = parts.next().ok_or(LoadError::NotSupported)?;
+        let mut s = self.state.lock().unwrap();
+        match s.entries.get(uri) {
+            Some(Some(Ok(data))) => Ok(BytesPoll::Ready {
+                size: None,
+                mime: None,
+                bytes: Bytes::Shared(data.clone()),
+            }),
+            Some(Some(Err(e))) => Err(LoadError::Loading(e.clone())),
+            Some(None) => Ok(BytesPoll::Pending { size: None }),
+            None => {
+                self.sender
+                    .send(Job {
+                        key: uri.into(),
+                        url: url.into(),
+                        scope,
+                        online,
+                        generation: s.generation,
+                        ctx: ctx.clone(),
+                    })
+                    .map_err(|_| LoadError::Loading("封面加载已停止".into()))?;
+                s.entries.insert(uri.into(), None);
+                Ok(BytesPoll::Pending { size: None })
+            }
+        }
+    }
+    fn forget(&self, uri: &str) {
+        self.state.lock().unwrap().entries.remove(uri);
+    }
+    fn forget_all(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.generation += 1;
+        s.entries.clear();
+    }
+    fn byte_size(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .filter_map(|e| e.as_ref()?.as_ref().ok())
+            .map(|b| b.len())
+            .sum()
+    }
+}

@@ -1,6 +1,6 @@
 use crate::{
     api::Api,
-    model::{lrc, time, Activity, Collection, Person, Song},
+    model::{time, Activity, Collection, LyricText, Person, Song},
     player::{self, Output},
 };
 use eframe::egui::*;
@@ -43,6 +43,7 @@ enum Section {
 #[serde(default)]
 struct Content {
     person: Option<Person>,
+    favorites: Option<Vec<u64>>,
     people: Vec<Person>,
     events: Vec<Activity>,
     cursor: i64,
@@ -57,11 +58,15 @@ struct Content {
 struct Preferences {
     base: String,
     quality: String,
+    device: String,
     theme: String,
     lyric_size: f32,
+    lyric_mode: u8,
     floating: bool,
+    close_action: String,
     volume: f32,
     cache: bool,
+    cache_mb: u64,
     offline: bool,
     repeat: u8,
     shuffle: bool,
@@ -71,11 +76,15 @@ impl Default for Preferences {
         Self {
             base: String::new(),
             quality: "exhigh".into(),
+            device: String::new(),
             theme: "自动".into(),
             lyric_size: 28.,
+            lyric_mode: 1,
             floating: true,
+            close_action: "询问".into(),
             volume: 0.7,
             cache: true,
+            cache_mb: 8192,
             offline: false,
             repeat: 0,
             shuffle: false,
@@ -85,9 +94,10 @@ impl Default for Preferences {
 enum Payload {
     Page(Content),
     Audio(std::sync::Arc<[u8]>),
-    Lyrics(String),
+    Lyrics(LyricText),
     Qr(String, String),
     Login(i64, String),
+    Changed(Option<(u64, bool)>),
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Job {
@@ -95,12 +105,14 @@ enum Job {
     Audio,
     Lyrics,
     Login,
+    Change,
 }
 struct Event(Job, u64, Result<Payload, String>);
 pub struct App {
     #[cfg(windows)]
     desktop: Option<crate::desktop::Desktop>,
     prefs: Preferences,
+    artwork: std::sync::Arc<crate::artwork::Artwork>,
     api: Api,
     session: String,
     scope: u64,
@@ -124,22 +136,32 @@ pub struct App {
     output: Option<Output>,
     duration: f32,
     lyrics: Vec<(f32, String)>,
-    lyric_cache: HashMap<(u64, u64), String>,
+    lyric_cache: HashMap<(u64, u64), LyricText>,
     show_lyrics: bool,
     tab: usize,
     qr: Option<(String, qrcode::QrCode)>,
     poll: Option<Instant>,
     startup: bool,
+    #[cfg(windows)]
+    close_dialog: bool,
+    #[cfg(windows)]
+    quitting: bool,
     focus_search: bool,
     saved_people: HashMap<u64, Vec<Person>>,
     identity_id: String,
     alias: String,
     mine_tab: usize,
+    editing_playlist: String,
+    library_query: String,
+    change_busy: bool,
+    favorite_ids: Option<std::collections::HashSet<u64>>,
 }
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
         egui_extras::install_image_loaders(ctx);
+        let artwork = crate::artwork::Artwork::new();
+        ctx.add_bytes_loader(artwork.clone());
         let mut fonts = FontDefinitions::default();
         let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
         for path in [
@@ -183,18 +205,35 @@ impl App {
             .and_then(|s| eframe::get_value(s, &format!("index-{scope}")))
             .unwrap_or_default();
         let index = index.min(queue.len().saturating_sub(1));
-        let lyric_cache: HashMap<(u64, u64), String> = cc
+        let lyric_cache: HashMap<(u64, u64), LyricText> = cc
             .storage
-            .and_then(|s| eframe::get_value(s, "lyrics"))
-            .unwrap_or_default();
+            .and_then(|s| eframe::get_value(s, "multilingual-lyrics"))
+            .unwrap_or_else(|| {
+                let old: HashMap<(u64, u64), String> = cc
+                    .storage
+                    .and_then(|s| eframe::get_value(s, "lyrics"))
+                    .unwrap_or_default();
+                old.into_iter()
+                    .map(|(k, original)| {
+                        (
+                            k,
+                            LyricText {
+                                original,
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect()
+            });
         let restored = queue.get(index);
         let lyrics = restored
             .and_then(|s| lyric_cache.get(&(scope, s.id)))
-            .map_or_else(Vec::new, |s| lrc(s));
+            .map_or_else(Vec::new, |s| s.lines(prefs.lyric_mode));
         let duration = restored.map_or(0., |s| s.seconds);
         Self {
             #[cfg(windows)]
             desktop: crate::desktop::Desktop::new(ctx).ok(),
+            artwork,
             endpoint: prefs.base.clone(),
             prefs,
             api,
@@ -228,6 +267,10 @@ impl App {
             qr: None,
             poll: None,
             startup: true,
+            #[cfg(windows)]
+            close_dialog: false,
+            #[cfg(windows)]
+            quitting: false,
             focus_search: false,
             saved_people: cc
                 .storage
@@ -236,6 +279,10 @@ impl App {
             identity_id: String::new(),
             alias: String::new(),
             mine_tab: 0,
+            editing_playlist: String::new(),
+            library_query: String::new(),
+            change_busy: false,
+            favorite_ids: None,
         }
     }
     fn task(
@@ -333,6 +380,7 @@ impl App {
                 }
                 Page::Mine => {
                     let me = api.me()?;
+                    c.favorites = api.favorite_ids(me.id).ok();
                     c.covers = api.user_playlists(me.id)?;
                     c.person = Some(me);
                 }
@@ -399,7 +447,7 @@ impl App {
         self.lyrics = self
             .lyric_cache
             .get(&(self.scope, song.id))
-            .map_or_else(Vec::new, |s| lrc(s));
+            .map_or_else(Vec::new, |s| s.lines(self.prefs.lyric_mode));
         self.duration = song.seconds;
         if let Some(out) = &mut self.output {
             out.sink.take();
@@ -410,8 +458,10 @@ impl App {
             self.prefs.cache,
             self.prefs.offline,
         );
+        let epoch = player::epoch();
+        let limit = self.prefs.cache_mb.saturating_mul(1024 * 1024);
         self.task(ctx, Job::Audio, self.audio_id, move |api| {
-            player::load(&api, scope, song.id, &q, cache, offline).map(Payload::Audio)
+            player::load(&api, scope, song.id, &q, cache, offline, epoch, limit).map(Payload::Audio)
         });
         if !offline {
             self.task(ctx, Job::Lyrics, self.audio_id, move |api| {
@@ -460,6 +510,11 @@ impl App {
                     self.status = format!("无法更新 Windows 凭据：{e}");
                     return;
                 }
+                self.library_query.clear();
+                self.editing_playlist.clear();
+                self.favorite_ids = None;
+                self.change_busy = false;
+                player::cancel_writes();
                 self.api = api;
                 self.session = cookie;
                 self.prefs.base = base;
@@ -484,9 +539,13 @@ impl App {
                 Job::Page => self.page_id,
                 Job::Audio | Job::Lyrics => self.audio_id,
                 Job::Login => self.login_id,
+                Job::Change => self.scope,
             };
             if expected != id {
                 continue;
+            }
+            if job == Job::Change {
+                self.change_busy = false;
             }
             if job == Job::Page {
                 self.loading = false;
@@ -495,8 +554,41 @@ impl App {
                 self.pending_audio = false;
             }
             match r {
+                Ok(Payload::Changed(fav)) => {
+                    if let (Some((id, like)), Some(ids)) = (fav, &mut self.favorite_ids) {
+                        if like {
+                            ids.insert(id);
+                        } else {
+                            ids.remove(&id);
+                        }
+                    }
+                    self.fresh.clear();
+                    if matches!(self.page(), Page::Mine | Page::Playlist(_)) {
+                        self.load(ctx, false, true);
+                    }
+                    self.status = "已保存".into();
+                }
                 Ok(Payload::Page(mut v)) => {
+                    if let Some(ids) = &v.favorites {
+                        self.favorite_ids = Some(ids.iter().copied().collect());
+                    }
                     if self.can_save(&self.page()) {
+                        if matches!(self.page(), Page::Album(_) | Page::Playlist(_)) {
+                            if let Some(old) = self.cache.get(&self.key()) {
+                                let known: std::collections::HashSet<_> = v
+                                    .ids
+                                    .iter()
+                                    .copied()
+                                    .chain(v.songs.iter().map(|s| s.id))
+                                    .collect();
+                                for song in &old.songs {
+                                    if !known.contains(&song.id) {
+                                        player::pin(self.scope, song.id);
+                                        v.songs.push(song.clone());
+                                    }
+                                }
+                            }
+                        }
                         if matches!(self.page(), Page::Profile(_, Section::Activity)) {
                             if let Some(old) = self.cache.get(&self.key()) {
                                 let window = v
@@ -527,7 +619,7 @@ impl App {
                 Ok(Payload::Audio(bytes)) => {
                     let result = (|| {
                         if self.output.is_none() {
-                            self.output = Some(Output::new()?);
+                            self.output = Some(Output::new(&self.prefs.device)?);
                         }
                         self.output
                             .as_mut()
@@ -540,8 +632,8 @@ impl App {
                         _ => {}
                     }
                 }
-                Ok(Payload::Lyrics(s)) if !s.is_empty() => {
-                    self.lyrics = lrc(&s);
+                Ok(Payload::Lyrics(s)) if !s.original.is_empty() => {
+                    self.lyrics = s.lines(self.prefs.lyric_mode);
                     if let Some(song) = self.queue.get(self.index) {
                         self.lyric_cache.insert((self.scope, song.id), s);
                     }
@@ -692,6 +784,17 @@ impl App {
             );
         }
     }
+    fn change(
+        &mut self,
+        ctx: &Context,
+        f: impl FnOnce(Api) -> Result<Payload, String> + Send + 'static,
+    ) {
+        if self.change_busy || self.prefs.offline || self.session.is_empty() {
+            return;
+        }
+        self.change_busy = true;
+        self.task(ctx, Job::Change, self.scope, f);
+    }
     fn songs(&mut self, ui: &mut Ui, ctx: &Context) {
         let queue = self.page() == Page::Queue;
         let songs = if queue {
@@ -703,6 +806,23 @@ impl App {
         let mut navigate = None;
         let mut enqueue = None;
         let mut remove = None;
+        let mut fav = None;
+        let mut add = None;
+        let mine = self.cache.get(&format!(
+            "{}:{}",
+            self.scope,
+            serde_json::to_string(&Page::Mine).unwrap()
+        ));
+        let owned = mine
+            .and_then(|c| {
+                c.person.as_ref().map(|p| {
+                    c.covers
+                        .iter()
+                        .filter(|a| a.owner == p.id && !a.liked)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default();
         if !queue && !songs.is_empty() && ui.button("▶  播放全部").clicked() {
             play = Some(0);
         }
@@ -752,6 +872,30 @@ impl App {
                     }
                     ui.label(time(song.seconds));
                     ui.menu_button("···", |ui| {
+                        if !self.session.is_empty() && !self.prefs.offline && !self.change_busy {
+                            if let Some(ids) = &self.favorite_ids {
+                                let liked = ids.contains(&song.id);
+                                if ui
+                                    .button(if liked {
+                                        "取消喜欢"
+                                    } else {
+                                        "喜欢歌曲"
+                                    })
+                                    .clicked()
+                                {
+                                    fav = Some((song.id, !liked));
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.menu_button("添加到歌单", |ui| {
+                                for p in &owned {
+                                    if ui.button(&p.title).clicked() {
+                                        add = Some((p.id, song.id));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        }
                         if !queue && ui.button("下一首播放").clicked() {
                             enqueue = Some((song.clone(), true));
                             ui.close_menu();
@@ -766,6 +910,18 @@ impl App {
                         }
                     });
                 });
+            });
+        }
+        if let Some((id, like)) = fav {
+            self.change(ctx, move |a| {
+                a.favorite(id, like)?;
+                Ok(Payload::Changed(Some((id, like))))
+            });
+        }
+        if let Some((p, id)) = add {
+            self.change(ctx, move |api| {
+                api.add_track(p, id)?;
+                Ok(Payload::Changed(None))
             });
         }
         if let Some(p) = navigate {
@@ -879,6 +1035,27 @@ impl App {
                     }
                 } else if let Some(person) = person {
                     ui.horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.editing_playlist)
+                                .hint_text("新歌单名称"),
+                        );
+                        if ui
+                            .add_enabled(
+                                !self.editing_playlist.trim().is_empty()
+                                    && !self.change_busy
+                                    && !self.prefs.offline,
+                                Button::new("创建歌单"),
+                            )
+                            .clicked()
+                        {
+                            let name = self.editing_playlist.trim().to_owned();
+                            self.change(ctx, move |api| {
+                                api.create_playlist(&name)?;
+                                Ok(Payload::Changed(None))
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
                         for (i, label) in ["创建", "收藏"].into_iter().enumerate() {
                             ui.selectable_value(&mut self.mine_tab, i, label);
                         }
@@ -895,6 +1072,13 @@ impl App {
                             }
                         }
                     });
+                    ui.add(
+                        TextEdit::singleline(&mut self.library_query).hint_text("搜索本地音乐库"),
+                    );
+                    if !self.library_query.trim().is_empty() {
+                        self.library_results(ui, ctx, person.id);
+                        return;
+                    }
                     let saved = std::mem::take(&mut self.content.covers);
                     self.content.covers = saved
                         .iter()
@@ -1075,6 +1259,99 @@ impl App {
             self.go(ctx, page);
         }
     }
+    fn library_results(&mut self, ui: &mut Ui, ctx: &Context, uid: u64) {
+        let query = self.library_query.trim().to_lowercase();
+        let mut open = None;
+        let mut selected = None;
+        let prefix = format!("{}:", self.scope);
+        let playlists = &self.content.covers;
+        let albums = self
+            .cache
+            .get(&(prefix.clone() + &serde_json::to_string(&Page::Albums).unwrap()))
+            .map(|c| c.covers.as_slice())
+            .unwrap_or_default();
+        for (label, items, is_album) in [
+            ("歌单", playlists.as_slice(), false),
+            ("专辑", albums, true),
+        ] {
+            let mut header = false;
+            for p in items
+                .iter()
+                .filter(|p| p.title.to_lowercase().contains(&query))
+            {
+                if !header {
+                    ui.heading(label);
+                    header = true;
+                }
+                if ui.button(&p.title).clicked() {
+                    open = Some(if is_album {
+                        Page::Album(p.clone())
+                    } else {
+                        Page::Playlist(p.clone())
+                    });
+                }
+            }
+        }
+        let mut results =
+            std::collections::BTreeMap::<u64, (Song, std::collections::BTreeSet<String>)>::new();
+        let mut covered = std::collections::HashSet::new();
+        for (key, c) in &self.cache {
+            let Some(route) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Ok(page) = serde_json::from_str::<Page>(route) else {
+                continue;
+            };
+            let (id, label, album) = match page {
+                Page::Playlist(p)
+                    if playlists
+                        .iter()
+                        .any(|a| a.id == p.id && (a.owner == uid || a.liked)) =>
+                {
+                    (p.id, p.title, false)
+                }
+                Page::Album(p) if albums.iter().any(|a| a.id == p.id) => (p.id, p.title, true),
+                _ => continue,
+            };
+            covered.insert((id, album));
+            for song in &c.songs {
+                if [
+                    song.title.as_str(),
+                    song.artist.as_str(),
+                    song.album.as_str(),
+                ]
+                .into_iter()
+                .any(|s| s.to_lowercase().contains(&query))
+                {
+                    results
+                        .entry(song.id)
+                        .or_insert_with(|| (song.clone(), Default::default()))
+                        .1
+                        .insert(label.clone());
+                }
+            }
+        }
+        ui.small(format!("已保存 {} 个歌单或专辑的曲目数据", covered.len()));
+        if !results.is_empty() {
+            ui.heading("歌曲");
+        }
+        for (i, (song, sources)) in results.values().enumerate() {
+            if ui
+                .button(format!("{} · {}", song.title, song.artist))
+                .clicked()
+            {
+                selected = Some(i);
+            }
+            ui.small(sources.iter().cloned().collect::<Vec<_>>().join(" / "));
+        }
+        if let Some(i) = selected {
+            self.queue = results.into_values().map(|(s, _)| s).collect();
+            self.play(ctx, i);
+        }
+        if let Some(page) = open {
+            self.go(ctx, page);
+        }
+    }
     fn manage_people(&mut self, ui: &mut Ui, ctx: &Context) {
         ui.heading("人物管理");
         ui.horizontal(|ui| {
@@ -1150,6 +1427,29 @@ impl App {
         ui.add_space(12.);
         match self.tab {
             0 => {
+                ComboBox::from_label("输出设备")
+                    .selected_text(if self.prefs.device.is_empty() {
+                        "系统默认"
+                    } else {
+                        &self.prefs.device
+                    })
+                    .show_ui(ui, |ui| {
+                        let mut selected = self.prefs.device.clone();
+                        ui.selectable_value(&mut selected, String::new(), "系统默认");
+                        for name in Output::devices() {
+                            ui.selectable_value(&mut selected, name.clone(), name);
+                        }
+                        if selected != self.prefs.device {
+                            let result = self
+                                .output
+                                .as_mut()
+                                .map_or(Ok(()), |o| o.switch_device(&selected, self.prefs.volume));
+                            match result {
+                                Ok(()) => self.prefs.device = selected,
+                                Err(e) => self.status = e,
+                            }
+                        }
+                    });
                 ui.label("播放音质");
                 ui.horizontal_wrapped(|ui| {
                     for (k, n) in [
@@ -1169,6 +1469,8 @@ impl App {
                     .checkbox(&mut self.prefs.offline, "纪念模式（仅使用本地内容）")
                     .changed()
                 {
+                    player::cancel_writes();
+                    ctx.forget_all_images();
                     self.login_id += 1;
                     self.poll = None;
                     self.qr = None;
@@ -1176,16 +1478,42 @@ impl App {
                     self.pending_audio = false;
                     self.load(ctx, false, false);
                 }
-                if ui.button("清空音频缓存").clicked() {
-                    if let Some(r) = player::cache_root() {
-                        match std::fs::remove_dir_all(r) {
-                            Ok(()) => self.status = "音频缓存已清空".into(),
-                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                                self.status = e.to_string()
-                            }
-                            _ => {}
+                if ui.button("清空封面缓存").clicked() {
+                    match self.artwork.clear() {
+                        Ok(()) => {
+                            ctx.forget_all_images();
+                            self.status = "封面缓存已清空".into();
                         }
+                        Err(e) => self.status = e,
                     }
+                }
+                ComboBox::from_label("音频缓存上限")
+                    .selected_text(if self.prefs.cache_mb == 0 {
+                        "不限".into()
+                    } else {
+                        format!("{} MiB", self.prefs.cache_mb)
+                    })
+                    .show_ui(ui, |ui| {
+                        for mb in [512, 1024, 2048, 4096, 8192, 16384, 0] {
+                            ui.selectable_value(
+                                &mut self.prefs.cache_mb,
+                                mb,
+                                if mb == 0 {
+                                    "不限".into()
+                                } else {
+                                    format!("{mb} MiB")
+                                },
+                            );
+                        }
+                    });
+                if ui.button("查看缓存占用").clicked() {
+                    let (count, size) = player::usage();
+                    self.status = format!("{count} 首完整音频，{:.1} MiB", size as f64 / 1048576.);
+                }
+                if ui.button("清空音频缓存").clicked() {
+                    self.status = player::clear()
+                        .map(|_| "音频缓存已清空".into())
+                        .unwrap_or_else(|e| e);
                 }
             }
             2 => {
@@ -1199,6 +1527,18 @@ impl App {
                 });
             }
             _ => {
+                #[cfg(windows)]
+                ComboBox::from_label("关闭主窗口时")
+                    .selected_text(&self.prefs.close_action)
+                    .show_ui(ui, |ui| {
+                        for choice in ["询问", "收起到托盘", "退出"] {
+                            ui.selectable_value(
+                                &mut self.prefs.close_action,
+                                choice.into(),
+                                choice,
+                            );
+                        }
+                    });
                 ui.label("自定义网易云音乐 API（留空使用内置服务）");
                 ui.horizontal(|ui| {
                     ui.add_sized(
@@ -1365,9 +1705,29 @@ impl App {
             });
     }
     fn lyrics_page(&mut self, ui: &mut Ui, ctx: &Context) {
-        if ui.button("⌄  收起歌词").clicked() {
-            self.show_lyrics = false;
-        }
+        ui.horizontal(|ui| {
+            if ui.button("⌄  收起歌词").clicked() {
+                self.show_lyrics = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
+            if ui.button("全屏").clicked() {
+                let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!on));
+            }
+            let mode = self.prefs.lyric_mode;
+            for (key, label) in [(0, "原文"), (1, "译文"), (2, "音译")] {
+                ui.selectable_value(&mut self.prefs.lyric_mode, key, label);
+            }
+            if mode != self.prefs.lyric_mode {
+                if let Some(text) = self
+                    .queue
+                    .get(self.index)
+                    .and_then(|s| self.lyric_cache.get(&(self.scope, s.id)))
+                {
+                    self.lyrics = text.lines(self.prefs.lyric_mode);
+                }
+            }
+        });
         let pos = self.position();
         let current = self
             .lyrics
@@ -1478,9 +1838,22 @@ fn titlebar(ctx: &Context, title: &str) {
         });
 }
 fn cover(ui: &mut Ui, url: &str, size: Vec2, network: bool) -> Response {
-    if network && !url.is_empty() {
+    let scope = ui.ctx().data(|d| {
+        d.get_temp::<Option<u64>>(Id::new("artwork-scope"))
+            .flatten()
+    });
+    if !url.is_empty() && (network || scope.is_some()) {
+        let secure = url.replacen("http://", "https://", 1);
+        let uri = if let Some(scope) = scope {
+            format!(
+                "kkart://{scope}/{}/{secure}",
+                if network { "online" } else { "offline" }
+            )
+        } else {
+            secure
+        };
         ui.add(
-            Image::new(url.replacen("http://", "https://", 1))
+            Image::new(uri)
                 .fit_to_exact_size(size)
                 .corner_radius(8)
                 .sense(Sense::click()),
@@ -1551,7 +1924,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, &format!("queue-{}", self.scope), &self.queue);
         eframe::set_value(storage, &format!("index-{}", self.scope), &self.index);
-        eframe::set_value(storage, "lyrics", &self.lyric_cache);
+        eframe::set_value(storage, "multilingual-lyrics", &self.lyric_cache);
         eframe::set_value(storage, "people", &self.saved_people);
         eframe::set_value(storage, "preferences", &self.prefs);
         eframe::set_value(storage, "snapshots", &self.cache);
@@ -1565,7 +1938,10 @@ impl eframe::App for App {
                 Previous => self.advance(ctx, -1, false),
                 Next => self.advance(ctx, 1, false),
                 Restore => crate::desktop::restore(ctx),
-                Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
                 Minimize => {
                     if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
                         crate::desktop::restore(ctx);
@@ -1583,6 +1959,47 @@ impl eframe::App for App {
                 }
             }
         }
+        #[cfg(windows)]
+        {
+            if ctx.input(|i| i.viewport().close_requested())
+                && !self.quitting
+                && self.desktop.is_some()
+            {
+                match self.prefs.close_action.as_str() {
+                    "退出" => {}
+                    "收起到托盘" => {
+                        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    }
+                    _ => {
+                        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                        self.close_dialog = true;
+                    }
+                }
+            }
+            if self.close_dialog {
+                Window::new("关闭主窗口")
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("收起到托盘").clicked() {
+                                self.close_dialog = false;
+                                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                            }
+                            if ui.button("退出").clicked() {
+                                self.close_dialog = false;
+                                self.quitting = true;
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                            if ui.button("取消").clicked() {
+                                self.close_dialog = false;
+                            }
+                        });
+                    });
+            }
+        }
         ctx.set_theme(match self.prefs.theme.as_str() {
             "浅色" => ThemePreference::Light,
             "深色" => ThemePreference::Dark,
@@ -1593,6 +2010,27 @@ impl eframe::App for App {
             self.load(ctx, false, false);
         }
         self.events(ctx);
+        let page = self.page();
+        let eligible = match &page {
+            Page::Mine | Page::Albums => true,
+            Page::Profile(..) => self.can_save(&page),
+            Page::Playlist(p) | Page::Album(p) => {
+                let parent = if matches!(page, Page::Album(_)) {
+                    Page::Albums
+                } else {
+                    Page::Mine
+                };
+                self.cache
+                    .get(&format!(
+                        "{}:{}",
+                        self.scope,
+                        serde_json::to_string(&parent).unwrap()
+                    ))
+                    .is_some_and(|c| c.covers.iter().any(|a| a.id == p.id))
+            }
+            _ => false,
+        };
+        ctx.data_mut(|d| d.insert_temp(Id::new("artwork-scope"), eligible.then_some(self.scope)));
         if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F)) {
             self.go(ctx, Page::Explore("全部".into()));
             self.focus_search = true;
@@ -1602,7 +2040,8 @@ impl eframe::App for App {
         {
             self.toggle(ctx);
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if self.show_lyrics && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
             self.show_lyrics = false;
         }
         if cfg!(windows) {

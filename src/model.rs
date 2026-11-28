@@ -105,6 +105,37 @@ pub fn lrc(input: &str) -> Vec<(f32, String)> {
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
     rows
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LyricText {
+    pub original: String,
+    pub translation: String,
+    pub romanization: String,
+}
+impl LyricText {
+    pub fn lines(&self, mode: u8) -> Vec<(f32, String)> {
+        let extra = match mode {
+            1 => &self.translation,
+            2 => &self.romanization,
+            _ => return lrc(&self.original),
+        };
+        let lookup: std::collections::BTreeMap<i64, String> = lrc(extra)
+            .into_iter()
+            .map(|(t, text)| ((t * 1000.).round() as i64, text))
+            .collect();
+        lrc(&self.original)
+            .into_iter()
+            .map(|(t, mut line)| {
+                if let Some(second) = lookup.get(&((t * 1000.).round() as i64)) {
+                    if second != &line {
+                        line.push('\n');
+                        line.push_str(second);
+                    }
+                }
+                (t, line)
+            })
+            .collect()
+    }
+}
 pub fn time(seconds: f32) -> String {
     let t = seconds as u32;
     format!("{}:{:02}", t / 60, t % 60)
@@ -113,6 +144,19 @@ pub fn time(seconds: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translated_lines_align_by_timestamp() {
+        let text = LyricText {
+            original: "[00:01]first\n[00:02.5]second".into(),
+            translation: "[00:02.50]二".into(),
+            romanization: String::new(),
+        };
+        assert_eq!(
+            text.lines(1),
+            vec![(1., "first".into()), (2.5, "second\n二".into())]
+        );
+        assert_eq!(text.lines(0), text.lines(2));
+    }
     #[test]
     fn multiple_lyric_tags() {
         assert_eq!(

@@ -115,6 +115,8 @@ impl Api {
                     "/user/followeds" => c.user_followeds(&q).await,
                     "/album/sublist" => c.album_sublist(&q).await,
                     "/like" => c.like(&q).await,
+                    "/playlist/create" => c.playlist_create(&q).await,
+                    "/playlist/tracks" => c.playlist_tracks(&q).await,
                     "/likelist" => c.likelist(&q).await,
                     "/recommend/songs" => c.recommend_songs(&q).await,
                     "/personal_fm" => c.personal_fm(&q).await,
@@ -278,13 +280,23 @@ impl Api {
     pub fn fm(&self) -> Result<Vec<Song>> {
         songs(&self.get("/personal_fm", "", &[])?["data"])
     }
-    pub fn lyrics(&self, id: u64) -> Result<String> {
+    pub fn lyrics(&self, id: u64) -> Result<crate::model::LyricText> {
         let v = self.get(
             "/lyric",
             "/song/lyric",
-            &[("id", id.to_string()), ("lv", "1".into())],
+            &[
+                ("id", id.to_string()),
+                ("lv", "-1".into()),
+                ("tv", "-1".into()),
+                ("rv", "-1".into()),
+            ],
         )?;
-        Ok(v["lrc"]["lyric"].as_str().unwrap_or_default().into())
+        let field = |k: &str| v[k]["lyric"].as_str().unwrap_or_default().to_owned();
+        Ok(crate::model::LyricText {
+            original: field("lrc"),
+            translation: field("tlyric"),
+            romanization: field("romalrc"),
+        })
     }
     pub fn audio(&self, id: u64, quality: &str) -> Result<Vec<u8>> {
         let v = self.get(
@@ -331,6 +343,39 @@ impl Api {
             v["code"].as_i64().unwrap_or(0),
             v["cookie"].as_str().unwrap_or_default().into(),
         ))
+    }
+    pub fn favorite_ids(&self, uid: u64) -> Result<Vec<u64>> {
+        let v = self.get("/likelist", "", &[("uid", uid.to_string())])?;
+        Ok(v["ids"]
+            .as_array()
+            .ok_or("喜欢列表不可用")?
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect())
+    }
+    pub fn favorite(&self, id: u64, like: bool) -> Result<()> {
+        self.get(
+            "/like",
+            "",
+            &[("id", id.to_string()), ("like", like.to_string())],
+        )?;
+        Ok(())
+    }
+    pub fn create_playlist(&self, name: &str) -> Result<()> {
+        self.get("/playlist/create", "", &[("name", name.into())])?;
+        Ok(())
+    }
+    pub fn add_track(&self, playlist: u64, song: u64) -> Result<()> {
+        self.get(
+            "/playlist/tracks",
+            "",
+            &[
+                ("op", "add".into()),
+                ("pid", playlist.to_string()),
+                ("tracks", song.to_string()),
+            ],
+        )?;
+        Ok(())
     }
     pub fn me(&self) -> Result<Person> {
         let v = self.get("/login/status", "", &[("timestamp", stamp())])?;
