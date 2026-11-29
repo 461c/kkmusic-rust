@@ -307,6 +307,7 @@ pub struct App {
     mine_tab: usize,
     editing_playlist: String,
     library_query: String,
+    playlist_query: String,
     change_busy: bool,
     favorite_ids: Option<std::collections::HashSet<u64>>,
 }
@@ -469,6 +470,7 @@ impl App {
             mine_tab: 0,
             editing_playlist: String::new(),
             library_query: String::new(),
+            playlist_query: String::new(),
             change_busy: false,
             favorite_ids: None,
         }
@@ -499,6 +501,7 @@ impl App {
     }
     fn go(&mut self, ctx: &Context, page: Page) {
         if self.page() != page {
+            self.playlist_query.clear();
             self.history.truncate(self.at + 1);
             self.history.push(page);
             self.at += 1;
@@ -846,6 +849,7 @@ impl App {
                 }
                 self.manual_status.clear();
                 self.library_query.clear();
+                self.playlist_query.clear();
                 self.editing_playlist.clear();
                 self.favorite_ids = None;
                 self.change_busy = false;
@@ -1349,11 +1353,34 @@ impl App {
     }
     fn songs(&mut self, ui: &mut Ui, ctx: &Context) {
         let queue = self.page() == Page::Queue;
+        let search_tracks = !queue
+            && matches!(self.page(), Page::Playlist(_) | Page::Album(_));
+        if search_tracks {
+            ui.add_sized(
+                [320., 32.],
+                TextEdit::singleline(&mut self.playlist_query).hint_text("在列表中搜索歌曲"),
+            );
+        }
+        let query = if search_tracks {
+            self.playlist_query.trim().to_lowercase()
+        } else {
+            String::new()
+        };
         let songs = if queue {
             &self.queue
         } else {
             &self.content.songs
         };
+        let visible_songs = songs
+            .iter()
+            .enumerate()
+            .filter(|(_, song)| {
+                query.is_empty()
+                    || [song.title.as_str(), song.artist.as_str(), song.album.as_str()]
+                        .into_iter()
+                        .any(|part| part.to_lowercase().contains(&query))
+            })
+            .collect::<Vec<_>>();
         let mut play = None;
         let mut navigate = None;
         let mut enqueue = None;
@@ -1380,7 +1407,10 @@ impl App {
             play = Some(0);
         }
         ui.add_space(8.);
-        for (i, song) in songs.iter().enumerate() {
+        if search_tracks && !query.is_empty() && visible_songs.is_empty() {
+            ui.label("没有匹配的歌曲");
+        }
+        for (i, song) in visible_songs {
             ui.push_id(i, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_sized([36., 44.], Label::new(format!("{:02}", i + 1)));
