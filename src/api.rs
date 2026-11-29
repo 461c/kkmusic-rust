@@ -128,6 +128,7 @@ impl Api {
                     "/likelist" => c.likelist(&q).await,
                     "/recommend/songs" => c.recommend_songs(&q).await,
                     "/personal_fm" => c.personal_fm(&q).await,
+                    "/fm_trash" => c.fm_trash(&q).await,
                     "/mv/url" => c.mv_url(&q).await,
                     "/song/url/v1" => c.song_url_v1(&q).await,
                     _ => return Err("未知接口".to_owned()),
@@ -226,6 +227,9 @@ impl Api {
         Ok((songs, ids))
     }
     pub fn details(&self, ids: &[u64]) -> Result<Vec<Song>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let csv = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
         let v = self.get(
             "/song/detail",
@@ -340,6 +344,14 @@ impl Api {
     }
     pub fn fm(&self) -> Result<Vec<Song>> {
         songs(&self.get("/personal_fm", "", &[])?["data"])
+    }
+    pub fn fm_trash(&self, id: u64) -> Result<()> {
+        self.get(
+            "/fm_trash",
+            "",
+            &[("id", id.to_string()), ("timestamp", stamp())],
+        )?;
+        Ok(())
     }
     pub fn lyrics(&self, id: u64) -> Result<crate::model::LyricText> {
         let v = self.get(
@@ -705,6 +717,11 @@ mod tests {
             v["data"]["qrurl"],
             "https://music.163.com/login?codekey=fixture"
         );
+    }
+    #[test]
+    fn empty_song_details_need_no_network_request() {
+        let api = Api::new("", String::new()).unwrap();
+        assert!(api.details(&[]).unwrap().is_empty());
     }
 }
 

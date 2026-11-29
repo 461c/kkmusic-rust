@@ -523,9 +523,11 @@ impl App {
                         let me = api.me()?;
                         c.ids = api.favorite_ids(me.id)?;
                     }
-                    let end = (c.offset + 50).min(c.ids.len());
-                    c.songs.extend(api.details(&c.ids[c.offset..end])?);
-                    c.offset = end;
+                    if c.offset < c.ids.len() {
+                        let end = (c.offset + 50).min(c.ids.len());
+                        c.songs.extend(api.details(&c.ids[c.offset..end])?);
+                        c.offset = end;
+                    }
                     c.more = c.offset < c.ids.len();
                 }
                 Page::Albums => c.covers = api.albums()?,
@@ -2187,6 +2189,19 @@ impl App {
                                         Ok(Payload::Changed(Some((id, !liked))))
                                     });
                                 }
+                            }
+                            if matches!(self.page(), Page::Fm)
+                                && !self.session.is_empty()
+                                && !self.prefs.offline
+                                && !self.change_busy
+                                && ui.small_button("不喜欢").clicked()
+                            {
+                                let id = title.id;
+                                self.advance(ctx, 1, false);
+                                self.change(ctx, move |api| {
+                                    api.fm_trash(id)?;
+                                    Ok(Payload::Changed(None))
+                                });
                             }
                             if icon_button(ui, 2, "上一首", 22., false).clicked() {
                                 self.advance(ctx, -1, false);
