@@ -91,6 +91,7 @@ impl Collection {
             cover: v
                 .get("coverImgUrl")
                 .or_else(|| v.get("picUrl"))
+                .or_else(|| v.get("imgurl"))
                 .or_else(|| v.get("cover"))
                 .and_then(Value::as_str)
                 .unwrap_or_default()

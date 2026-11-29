@@ -24,6 +24,8 @@ enum Page {
     Search(String),
     SearchCards(String, u32),
     Album(Collection),
+    ArtistAlbums(Collection),
+    ArtistVideos(Collection),
     Video(u64, String),
     Artist(Collection),
     Daily,
@@ -560,6 +562,18 @@ impl App {
                 Page::SearchCards(s, k) => c.covers = api.search_cards(&s, k)?,
                 Page::Album(p) => c.songs = api.album(p.id)?,
                 Page::Artist(p) => c.songs = api.artist(p.id)?,
+                Page::ArtistAlbums(p) => {
+                    let list = api.artist_albums(p.id, c.offset)?;
+                    c.more = list.len() == 50;
+                    c.offset += list.len();
+                    c.covers.extend(list);
+                }
+                Page::ArtistVideos(p) => {
+                    let list = api.artist_videos(p.id, c.offset)?;
+                    c.more = list.len() == 50;
+                    c.offset += list.len();
+                    c.covers.extend(list);
+                }
                 Page::Daily => c.songs = api.daily()?,
                 Page::Fm => c.songs = api.fm()?,
                 _ => {}
@@ -985,9 +999,14 @@ impl App {
             self.go(
                 ctx,
                 match self.page() {
-                    Page::SearchCards(_, 10) | Page::Albums | Page::NewAlbums => Page::Album(p),
+                    Page::SearchCards(_, 10)
+                    | Page::Albums
+                    | Page::NewAlbums
+                    | Page::ArtistAlbums(_) => Page::Album(p),
                     Page::SearchCards(_, 100) => Page::Artist(p),
-                    Page::SearchCards(_, 1004) => Page::Video(p.id, p.title),
+                    Page::SearchCards(_, 1004) | Page::ArtistVideos(_) => {
+                        Page::Video(p.id, p.title)
+                    }
                     _ => Page::Playlist(p),
                 },
             );
@@ -1386,13 +1405,49 @@ impl App {
                     }
                 }
             }
-            Page::Playlist(p) | Page::Album(p) | Page::Artist(p) => {
+            Page::Playlist(p) | Page::Album(p) => {
                 ui.horizontal(|ui| {
                     cover(ui, &p.cover, vec2(160., 160.), !self.prefs.offline);
                     ui.heading(&p.title);
                 });
                 ui.add_space(16.);
                 self.songs(ui, ctx);
+            }
+            Page::Artist(p) => {
+                ui.horizontal(|ui| {
+                    cover(ui, &p.cover, vec2(160., 160.), !self.prefs.offline);
+                    ui.heading(&p.title);
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("热门歌曲").clicked() {
+                        self.go(ctx, Page::Artist(p.clone()));
+                    }
+                    if ui.button("专辑").clicked() {
+                        self.go(ctx, Page::ArtistAlbums(p.clone()));
+                    }
+                    if ui.button("MV").clicked() {
+                        self.go(ctx, Page::ArtistVideos(p.clone()));
+                    }
+                });
+                self.songs(ui, ctx);
+            }
+            Page::ArtistAlbums(p) | Page::ArtistVideos(p) => {
+                ui.horizontal(|ui| {
+                    cover(ui, &p.cover, vec2(100., 100.), !self.prefs.offline);
+                    ui.heading(&p.title);
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("热门歌曲").clicked() {
+                        self.go(ctx, Page::Artist(p.clone()));
+                    }
+                    if ui.button("专辑").clicked() {
+                        self.go(ctx, Page::ArtistAlbums(p.clone()));
+                    }
+                    if ui.button("MV").clicked() {
+                        self.go(ctx, Page::ArtistVideos(p.clone()));
+                    }
+                });
+                self.covers(ui, ctx);
             }
             Page::Search(s) | Page::SearchCards(s, _) => {
                 ui.heading(format!("搜索「{s}」"));

@@ -311,6 +311,30 @@ impl Api {
             )?["hotSongs"],
         )
     }
+    pub fn artist_albums(&self, id: u64, offset: usize) -> Result<Vec<Collection>> {
+        let v = self.get(
+            "/artist/album",
+            "/artist/album",
+            &[
+                ("id", id.to_string()),
+                ("limit", "50".into()),
+                ("offset", offset.to_string()),
+            ],
+        )?;
+        collections(&v["hotAlbums"])
+    }
+    pub fn artist_videos(&self, id: u64, offset: usize) -> Result<Vec<Collection>> {
+        let v = self.get(
+            "/artist/mv",
+            "/artist/mv",
+            &[
+                ("id", id.to_string()),
+                ("limit", "50".into()),
+                ("offset", offset.to_string()),
+            ],
+        )?;
+        collections(&v["mvs"])
+    }
     pub fn daily(&self) -> Result<Vec<Song>> {
         songs(&self.get("/recommend/songs", "", &[])?["data"]["dailySongs"])
     }
