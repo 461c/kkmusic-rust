@@ -386,13 +386,31 @@ impl Api {
                     .map(str::to_owned)
             };
             let url = self
-                .get("/song/url/v1", "/song/url/v1", &params)
+                .get("/song/url/v1", "", &params)
                 .ok()
                 .and_then(read_url)
                 .or_else(|| {
-                    self.get("/song/url", "/song/url", &legacy)
+                    if self.configured() {
+                        None
+                    } else {
+                        self.get("/song/url/v1", "/song/url/v1", &params)
+                            .ok()
+                            .and_then(read_url)
+                    }
+                })
+                .or_else(|| {
+                    self.get("/song/url", "", &legacy)
                         .ok()
                         .and_then(read_url)
+                })
+                .or_else(|| {
+                    if self.configured() {
+                        None
+                    } else {
+                        self.get("/song/url", "/song/url", &legacy)
+                            .ok()
+                            .and_then(read_url)
+                    }
                 });
             let Some(url) = url else {
                 failures.push(*level);
