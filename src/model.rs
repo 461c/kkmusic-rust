@@ -65,6 +65,10 @@ pub struct Collection {
     pub liked: bool,
     #[serde(default)]
     pub update_time: u64,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub play_count: u64,
     pub id: u64,
     pub title: String,
     pub cover: String,
@@ -75,6 +79,13 @@ impl Collection {
             owner: v["creator"]["userId"].as_u64().unwrap_or(0),
             liked: v["specialType"] == 5,
             update_time: v["updateTime"].as_u64().unwrap_or(0),
+            subtitle: v["creator"]["nickname"]
+                .as_str()
+                .or_else(|| v["artist"]["name"].as_str())
+                .or_else(|| v["artists"].as_array().and_then(|a| a.first()).and_then(|a| a["name"].as_str()))
+                .unwrap_or_default()
+                .to_owned(),
+            play_count: v["playCount"].as_u64().or_else(|| v["play_count"].as_u64()).unwrap_or(0),
             id: v["id"].as_u64()?,
             title: v["name"].as_str()?.into(),
             cover: v
@@ -178,6 +189,23 @@ mod tests {
             let s = Song::parse(&v).unwrap();
             assert_eq!((s.album, s.artist, s.seconds), ("b".into(), "c".into(), 2.));
         }
+    }
+    #[test]
+    fn collection_metadata_keeps_cover_caption_and_play_count() {
+        let playlist = Collection::parse(&serde_json::json!({
+            "id": 1,
+            "name": "歌单",
+            "coverImgUrl": "https://example.test/cover.jpg",
+            "creator": {"userId": 9, "nickname": "创建者"},
+            "playCount": 12500
+        })).unwrap();
+        assert_eq!(playlist.subtitle, "创建者");
+        assert_eq!(playlist.play_count, 12500);
+        assert_eq!(playlist.cover, "https://example.test/cover.jpg");
+        let cached: Collection = serde_json::from_value(serde_json::json!({
+            "id": 2, "title": "旧缓存", "cover": ""
+        })).unwrap();
+        assert_eq!(cached.play_count, 0);
     }
 }
 

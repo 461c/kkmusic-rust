@@ -639,7 +639,7 @@ mod tests {
         });
         let api = Api::new(&format!("http://{addr}"), String::new()).unwrap();
         let bytes = api.audio(42, "exhigh").unwrap();
-        assert_eq!(bytes.as_ref(), include_bytes!("../assets/settings-silence.mp3"));
+        assert_eq!(bytes.as_slice(), include_bytes!("../assets/settings-silence.mp3"));
         assert!(rodio::Decoder::new(std::io::Cursor::new(bytes)).is_ok());
         server.join().unwrap();
     }

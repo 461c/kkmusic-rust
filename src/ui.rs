@@ -948,7 +948,7 @@ impl App {
             });
     }
     fn covers(&mut self, ui: &mut Ui, ctx: &Context) {
-        let cols = (ui.available_width() / 190.).floor().clamp(2., 8.) as usize;
+        let cols = (ui.available_width() / 212.).floor().clamp(2., 6.) as usize;
         let w = (ui.available_width() - 16. * (cols - 1) as f32) / cols as f32;
         let mut open = None;
         for row in self.content.covers.chunks(cols) {
@@ -969,6 +969,12 @@ impl App {
                             .clicked()
                         {
                             open = Some(p.clone());
+                        }
+                        if !p.subtitle.is_empty() {
+                            ui.small(RichText::new(&p.subtitle).weak());
+                        }
+                        if p.play_count > 0 {
+                            ui.small(format!("{} 次播放", compact_count(p.play_count)));
                         }
                     });
                 }
@@ -2246,6 +2252,13 @@ impl App {
         });
     }
 }
+fn compact_count(count: u64) -> String {
+    if count >= 10_000 {
+        format!("{:.1}万", count as f64 / 10_000.)
+    } else {
+        count.to_string()
+    }
+}
 fn icon_button(ui: &mut Ui, index: u8, title: &str, size: f32, selected: bool) -> Response {
     let tint = if selected {
         Color32::from_rgb(51, 94, 234)
@@ -2603,12 +2616,8 @@ impl eframe::App for App {
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(if ctx.style().visuals.dark_mode {
-                        Color32::BLACK
-                    } else {
-                        Color32::WHITE
-                    })
-                    .inner_margin(Margin::symmetric(44, 20)),
+                    .fill(ctx.style().visuals.panel_fill)
+                    .inner_margin(Margin::symmetric((ctx.screen_rect().width() * 0.1).clamp(44., 144.) as i8, 20)),
             )
             .show(ctx, |ui| {
                 if let Page::Video(_, title) = self.page() {
