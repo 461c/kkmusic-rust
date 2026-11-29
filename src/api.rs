@@ -142,6 +142,7 @@ impl Api {
                     "/playlist/update" => c.playlist_update(&q).await,
                     "/album/sub" => c.album_sub(&q).await,
                     "/artist/sub" => c.artist_sub(&q).await,
+                    "/artist/sublist" => c.artist_sublist(&q).await,
                     "/song/download/url" => c.song_download_url(&q).await,
                     "/song/url" => c.song_url(&q).await,
                     "backup/check" => c.cloud_upload_check(&q).await,
@@ -373,6 +374,14 @@ impl Api {
             ],
         )?;
         collections(&v["mvs"])
+    }
+    pub fn followed_artists(&self) -> Result<Vec<Collection>> {
+        let v = self.get(
+            "/artist/sublist",
+            "",
+            &[("limit", "1000".into()), ("offset", "0".into())],
+        )?;
+        collections(v.get("data").unwrap_or(&v["artists"]))
     }
     pub fn daily(&self) -> Result<Vec<Song>> {
         songs(&self.get("/recommend/songs", "", &[])?["data"]["dailySongs"])
@@ -1202,7 +1211,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for request_number in 0..2 {
+            for request_number in 0..3 {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut request = [0; 8192];
                 let n = socket.read(&mut request).unwrap();
@@ -1210,10 +1219,14 @@ mod tests {
                 let body = if request_number == 0 {
                     assert!(request.starts_with("GET /artists?") && request.contains("id=23"));
                     r#"{"code":200,"artist":{"id":23,"name":"歌手","picUrl":"https://example.test/a.jpg","briefDesc":"简介","followed":false},"hotSongs":[{"id":1,"name":"曲目","ar":[],"dt":1000}]}"#
-                } else {
+                } else if request_number == 1 {
                     assert!(request.starts_with("GET /artist/sub?"));
                     assert!(request.contains("id=23") && request.contains("t=1"));
                     r#"{"code":200}"#
+                } else {
+                    assert!(request.starts_with("GET /artist/sublist?"));
+                    assert!(request.contains("limit=1000") && request.contains("offset=0"));
+                    r#"{"code":200,"data":[{"id":23,"name":"歌手","picUrl":"https://example.test/a.jpg","followed":true}]}"#
                 };
                 write!(
                     socket,
@@ -1231,6 +1244,10 @@ mod tests {
         assert_eq!(artist.description, "简介");
         assert!(!artist.subscribed);
         api.subscribe_artist(23, true).unwrap();
+        let followed = api.followed_artists().unwrap();
+        assert_eq!(followed.len(), 1);
+        assert_eq!(followed[0].title, "歌手");
+        assert!(followed[0].subscribed);
         server.join().unwrap();
     }
     #[test]

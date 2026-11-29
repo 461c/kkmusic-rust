@@ -23,6 +23,7 @@ enum Page {
     Profile(u64, Section),
     Albums,
     Playlist(Collection),
+    FollowedArtists,
     Search(String),
     SearchCards(String, u32),
     Album(Collection),
@@ -553,7 +554,7 @@ impl App {
         {
             return;
         }
-        if matches!(page, Page::Mine | Page::LikedSongs | Page::Cloud)
+        if matches!(page, Page::Mine | Page::LikedSongs | Page::Cloud | Page::FollowedArtists)
             && self.session.is_empty()
         {
             return;
@@ -628,6 +629,7 @@ impl App {
                     c.more = more;
                 }
                 Page::Albums => c.covers = api.albums()?,
+                Page::FollowedArtists => c.covers = api.followed_artists()?,
                 Page::Profile(id, section) => {
                     if !more {
                         c.person = Some(api.person(id)?);
@@ -1326,7 +1328,7 @@ impl App {
                         if ui.selectable_label(matches!(self.page(), Page::NewAlbums), "新专辑").clicked() {
                             self.go(ctx, Page::NewAlbums);
                         }
-                    if ui.selectable_label(matches!(self.page(), Page::Mine | Page::LikedSongs | Page::Cloud | Page::Profile(..) | Page::Albums | Page::People | Page::Playlist(_) | Page::Album(_)), "音乐库").clicked() {
+                    if ui.selectable_label(matches!(self.page(), Page::Mine | Page::LikedSongs | Page::Cloud | Page::Profile(..) | Page::Albums | Page::FollowedArtists | Page::People | Page::Playlist(_) | Page::Album(_)), "音乐库").clicked() {
                         self.go(ctx, Page::Mine);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1395,6 +1397,7 @@ impl App {
                     | Page::NewAlbums
                     | Page::ArtistAlbums(_) => Page::Album(p),
                     Page::SearchCards(_, 100) => Page::Artist(p),
+                    Page::FollowedArtists => Page::Artist(p),
                     Page::SearchCards(_, 1004) | Page::ArtistVideos(_) => {
                         Page::Video(p.id, p.title)
                     }
@@ -1829,6 +1832,9 @@ impl App {
                         if ui.button("专辑").clicked() {
                             self.go(ctx, Page::Albums);
                         }
+                        if ui.button("关注的歌手").clicked() {
+                            self.go(ctx, Page::FollowedArtists);
+                        }
                         for (section, label) in [
                             (Section::Activity, "动态"),
                             (Section::Follows, "关注"),
@@ -1898,6 +1904,16 @@ impl App {
             Page::Albums => {
                 ui.heading("收藏专辑");
                 self.covers(ui, ctx);
+            }
+            Page::FollowedArtists => {
+                ui.heading(RichText::new("关注的歌手").size(36.).strong());
+                if self.session.is_empty() {
+                    ui.label("登录后查看关注的歌手");
+                } else if self.content.covers.is_empty() && self.prefs.offline {
+                    ui.label("尚无离线缓存的歌手列表");
+                } else {
+                    self.covers(ui, ctx);
+                }
             }
             Page::Profile(id, section) => {
                 let person = self.content.person.clone();
@@ -3509,7 +3525,7 @@ impl eframe::App for App {
         }
         let page = self.page();
         let eligible = match &page {
-            Page::Mine | Page::Albums | Page::Cloud => true,
+            Page::Mine | Page::Albums | Page::FollowedArtists | Page::Cloud => true,
             Page::Profile(..) => self.can_save(&page),
             Page::Playlist(p) | Page::Album(p) => {
                 let parent = if matches!(page, Page::Album(_)) {
