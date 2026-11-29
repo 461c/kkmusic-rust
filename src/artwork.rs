@@ -50,20 +50,36 @@ fn path(scope: u64, url: &str) -> Option<PathBuf> {
     Some(root()?.join(format!("{scope:016x}-{:016x}", h.finish())))
 }
 fn download(http: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> {
-    let r = http
-        .get(url)
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.without_url().to_string())?;
-    let mut bytes = vec![];
-    const LIMIT: u64 = 16 * 1024 * 1024;
-    r.take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > LIMIT || image::guess_format(&bytes).is_err() {
-        return Err("无法读取封面".into());
+    let mut candidates = vec![url.to_owned()];
+    if let Ok(mut parsed) = reqwest::Url::parse(url) {
+        if parsed.host_str().is_some_and(|h| h.ends_with(".music.126.net")) {
+            let _ = parsed.set_host(Some("music.126.net"));
+            candidates.push(parsed.to_string());
+        }
+        if parsed.query().is_some() {
+            parsed.set_query(None);
+            candidates.push(parsed.to_string());
+        }
     }
-    Ok(bytes)
+    candidates.dedup();
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    for url in candidates {
+        let response = http
+            .get(url)
+            .header("Referer", "https://music.163.com/")
+            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+            .send()
+            .and_then(|r| r.error_for_status());
+        let Ok(response) = response else { continue };
+        let mut bytes = vec![];
+        if response.take(LIMIT + 1).read_to_end(&mut bytes).is_ok()
+            && bytes.len() as u64 <= LIMIT
+            && image::guess_format(&bytes).is_ok()
+        {
+            return Ok(bytes);
+        }
+    }
+    Err("无法读取封面，请检查网络连接".into())
 }
 impl Artwork {
     pub fn new() -> Arc<Self> {
@@ -75,6 +91,7 @@ impl Artwork {
             std::thread::spawn(move || {
                 let http = reqwest::blocking::Client::builder()
                     .timeout(Duration::from_secs(20))
+                    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36")
                     .build();
                 loop {
                     let job = match rx.lock().unwrap().recv() {

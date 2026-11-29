@@ -324,28 +324,64 @@ impl Api {
         })
     }
     pub fn audio(&self, id: u64, quality: &str) -> Result<Vec<u8>> {
-        let v = self.get(
-            "/song/url/v1",
-            "",
-            &[("id", id.to_string()), ("level", quality.into())],
-        )?;
-        let url = v["data"][0]["url"].as_str().ok_or("当前歌曲没有可用音源")?;
-        let response = self
-            .media
-            .get(url.replacen("http://", "https://", 1))
-            .send()
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| e.without_url().to_string())?;
-        let mut data = Vec::new();
-        const MAX: u64 = 256 * 1024 * 1024;
-        response
-            .take(MAX + 1)
-            .read_to_end(&mut data)
-            .map_err(|e| e.to_string())?;
-        if data.len() as u64 > MAX {
-            return Err("音频超过单曲大小限制".into());
+        let levels: &[&str] = match quality {
+            "hires" => &["hires", "lossless", "exhigh", "higher", "standard"],
+            "lossless" => &["lossless", "exhigh", "higher", "standard"],
+            "exhigh" => &["exhigh", "higher", "standard"],
+            "higher" => &["higher", "standard"],
+            _ => &["standard"],
+        };
+        let mut failures = Vec::new();
+        for level in levels {
+            let params = [("id", id.to_string()), ("level", (*level).into())];
+            let bitrate = match *level {
+                "hires" => "999000",
+                "lossless" => "999000",
+                "exhigh" => "320000",
+                "higher" => "192000",
+                _ => "128000",
+            };
+            let legacy = [("id", id.to_string()), ("br", bitrate.into())];
+            let result = self
+                .get("/song/url/v1", "/song/url/v1", &params)
+                .or_else(|_| self.get("/song/url", "/song/url", &legacy));
+            let url = result
+                .ok()
+                .and_then(|v| v["data"].as_array().and_then(|a| a.first()).cloned())
+                .and_then(|v| v["url"].as_str().map(str::to_owned));
+            let Some(url) = url else {
+                failures.push(*level);
+                continue;
+            };
+            let response = match self
+                .media
+                .get(url.replacen("http://", "https://", 1))
+                .header("Referer", "https://music.163.com/")
+                .header("Accept", "audio/*,*/*;q=0.8")
+                .send()
+                .and_then(|r| r.error_for_status())
+            {
+                Ok(response) => response,
+                Err(_) => {
+                    failures.push(*level);
+                    continue;
+                }
+            };
+            let mut data = Vec::new();
+            const MAX: u64 = 256 * 1024 * 1024;
+            response
+                .take(MAX + 1)
+                .read_to_end(&mut data)
+                .map_err(|e| e.to_string())?;
+            if data.len() as u64 > MAX {
+                return Err("音频超过单曲大小限制".into());
+            }
+            if data.len() > 32 && !data.starts_with(b"<!DOCTYPE") && !data.starts_with(b"<html") {
+                return Ok(data);
+            }
+            failures.push(*level);
         }
-        Ok(data)
+        Err(format!("没有可播放的音源（已尝试 {} 音质）", failures.join("、")))
     }
     pub fn qr(&self) -> Result<(String, String)> {
         let key = self.get("/login/qr/key", "", &[("timestamp", stamp())])?["data"]["unikey"]
