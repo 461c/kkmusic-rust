@@ -61,6 +61,12 @@ fn download(http: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, Stri
             parsed.set_query(None);
             candidates.push(parsed.to_string());
         }
+        if parsed.scheme() == "https" {
+            let mut fallback = parsed.clone();
+            if fallback.set_scheme("http").is_ok() {
+                candidates.push(fallback.to_string());
+            }
+        }
     }
     candidates.dedup();
     const LIMIT: u64 = 16 * 1024 * 1024;

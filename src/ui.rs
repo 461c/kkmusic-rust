@@ -191,6 +191,7 @@ enum Payload {
     Lyrics(LyricText),
     Qr(String, String),
     Login(i64, String),
+    Scrobbled,
     Changed(Option<(u64, bool)>),
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -200,6 +201,7 @@ enum Job {
     Lyrics,
     Login,
     Change,
+    Scrobble,
 }
 struct Event(Job, u64, Result<Payload, String>);
 pub struct App {
@@ -234,6 +236,8 @@ pub struct App {
     search: String,
     queue: Vec<Song>,
     index: usize,
+    source_id: u64,
+    scrobbled: bool,
     output: Option<Output>,
     duration: f32,
     lyrics: Vec<(f32, String)>,
@@ -372,6 +376,8 @@ impl App {
             search: String::new(),
             queue,
             index,
+            source_id: 123,
+            scrobbled: false,
             output: None,
             duration,
             lyrics,
@@ -465,7 +471,7 @@ impl App {
         {
             return;
         }
-        if matches!(page, Page::Mine) && self.session.is_empty() {
+        if matches!(page, Page::Mine | Page::LikedSongs) && self.session.is_empty() {
             return;
         }
         if let Page::Video(id, _) = page {
@@ -598,6 +604,8 @@ impl App {
         let Some(song) = self.queue.get(index).cloned() else {
             return;
         };
+        self.scrobble(ctx, false);
+        self.scrobbled = false;
         self.index = index;
         self.audio_id += 1;
         self.pending_audio = true;
@@ -631,6 +639,7 @@ impl App {
         if matches!(self.page(), Page::Video(..)) {
             return;
         }
+        self.scrobble(ctx, ended);
         let n = self.queue.len();
         if n == 0 {
             return;
@@ -646,6 +655,35 @@ impl App {
             (self.index as isize + delta).rem_euclid(n as isize) as usize
         };
         self.play(ctx, next);
+    }
+    fn scrobble(&mut self, ctx: &Context, completed: bool) {
+        if self.scrobbled || self.prefs.offline || self.session.is_empty() {
+            return;
+        }
+        let Some(song) = self.queue.get(self.index).cloned() else {
+            return;
+        };
+        let seconds = if completed {
+            self.duration.max(0.) as u64
+        } else {
+            self.position().max(0.) as u64
+        };
+        if seconds == 0 {
+            return;
+        }
+        self.scrobbled = true;
+        let source_id = self.source_id;
+        self.task(ctx, Job::Scrobble, self.scope, move |api| {
+            api.scrobble(song.id, source_id, seconds)?;
+            Ok(Payload::Scrobbled)
+        });
+    }
+    fn source_for_page(&self) -> u64 {
+        match self.page() {
+            Page::Playlist(p) | Page::Album(p) => p.id,
+            Page::Artist(p) | Page::ArtistAlbums(p) | Page::ArtistVideos(p) => p.id,
+            _ => 0,
+        }
     }
     fn toggle(&mut self, ctx: &Context) {
         #[cfg(windows)]
@@ -715,6 +753,7 @@ impl App {
                 Job::Audio | Job::Lyrics => self.audio_id,
                 Job::Login => self.login_id,
                 Job::Change => self.scope,
+                Job::Scrobble => self.scope,
             };
             if expected != id {
                 continue;
@@ -752,6 +791,7 @@ impl App {
                     }
                 }
                 Ok(Payload::Exported(msg)) => self.status = msg,
+                Ok(Payload::Scrobbled) => {}
                 Ok(Payload::Imported(s)) => {
                     let old_device = self.prefs.device.clone();
                     self.prefs.import_portable(&s.settings);
@@ -912,7 +952,7 @@ impl App {
                     self.qr = None;
                     self.status = "二维码已失效，请重新获取".into();
                 }
-                Err(e) if job != Job::Lyrics => self.status = e,
+                Err(e) if job != Job::Lyrics && job != Job::Scrobble => self.status = e,
                 _ => {}
             }
         }
@@ -1205,6 +1245,8 @@ impl App {
         }
         if let Some(i) = play {
             if !queue {
+                self.scrobble(ctx, false);
+                self.source_id = self.source_for_page();
                 self.queue = self.content.songs.clone();
             }
             self.play(ctx, i);
@@ -1365,7 +1407,15 @@ impl App {
             Page::LikedSongs => {
                 ui.heading(RichText::new("喜欢的音乐").size(36.).strong());
                 ui.add_space(18.);
-                self.songs(ui, ctx);
+                if self.session.is_empty() {
+                    ui.label("登录后查看喜欢的音乐");
+                    if ui.button("扫码登录").clicked() {
+                        self.tab = 3;
+                        self.go(ctx, Page::Settings);
+                    }
+                } else {
+                    self.songs(ui, ctx);
+                }
             }
             Page::Albums => {
                 ui.heading("收藏专辑");
@@ -1668,6 +1718,8 @@ impl App {
             ui.small(sources.iter().cloned().collect::<Vec<_>>().join(" / "));
         }
         if let Some(i) = selected {
+            self.scrobble(ctx, false);
+            self.source_id = 0;
             self.queue = results.into_values().map(|(s, _)| s).collect();
             self.play(ctx, i);
         }
@@ -2416,20 +2468,7 @@ fn titlebar(ctx: &Context, title: &str) {
         });
 }
 fn cover(ui: &mut Ui, url: &str, size: Vec2, network: bool) -> Response {
-    let scope = ui.ctx().data(|d| {
-        d.get_temp::<Option<u64>>(Id::new("artwork-scope"))
-            .flatten()
-    });
-    if !url.is_empty() && (network || scope.is_some()) {
-        let secure = url.replacen("http://", "https://", 1);
-        let uri = if let Some(scope) = scope {
-            format!(
-                "kkart://{scope}/{}/{secure}",
-                if network { "online" } else { "offline" }
-            )
-        } else {
-            secure
-        };
+    if let Some(uri) = artwork_uri(ui.ctx(), url, network) {
         ui.add(
             Image::new(uri)
                 .fit_to_exact_size(size)
@@ -2449,6 +2488,25 @@ fn cover(ui: &mut Ui, url: &str, size: Vec2, network: bool) -> Response {
         resp
     }
 }
+fn artwork_uri(ctx: &Context, url: &str, network: bool) -> Option<String> {
+    if url.is_empty() {
+        return None;
+    }
+    let scope = ctx.data(|d| {
+        d.get_temp::<Option<u64>>(Id::new("artwork-scope"))
+            .flatten()
+    });
+    if !network && scope.is_none() {
+        return None;
+    }
+    let secure = url.replacen("http://", "https://", 1);
+    Some(scope.map_or(secure.clone(), |scope| {
+        format!(
+            "kkart://{scope}/{}/{secure}",
+            if network { "online" } else { "offline" }
+        )
+    }))
+}
 fn feature(
     ui: &mut Ui,
     w: f32,
@@ -2459,8 +2517,8 @@ fn feature(
 ) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(w, 198.), Sense::click());
     ui.painter().rect_filled(r, 16., color);
-    if let Some(url) = image.filter(|u| network && !u.is_empty()) {
-        Image::new(url.replacen("http://", "https://", 1))
+    if let Some(uri) = image.and_then(|url| artwork_uri(ui.ctx(), url, network)) {
+        Image::new(uri)
             .corner_radius(16)
             .paint_at(ui, r);
     }
@@ -2684,7 +2742,13 @@ impl eframe::App for App {
             }
             _ => false,
         };
-        ctx.data_mut(|d| d.insert_temp(Id::new("artwork-scope"), eligible.then_some(self.scope)));
+        let artwork_available = !self.prefs.offline || eligible;
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new("artwork-scope"),
+                artwork_available.then_some(self.scope),
+            )
+        });
         if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F)) {
             self.go(ctx, Page::Explore("全部".into()));
             self.focus_search = true;

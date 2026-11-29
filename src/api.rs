@@ -129,6 +129,7 @@ impl Api {
                     "/recommend/songs" => c.recommend_songs(&q).await,
                     "/personal_fm" => c.personal_fm(&q).await,
                     "/fm_trash" => c.fm_trash(&q).await,
+                    "/scrobble" => c.scrobble(&q).await,
                     "/mv/url" => c.mv_url(&q).await,
                     "/song/url/v1" => c.song_url_v1(&q).await,
                     _ => return Err("未知接口".to_owned()),
@@ -350,6 +351,24 @@ impl Api {
             "/fm_trash",
             "",
             &[("id", id.to_string()), ("timestamp", stamp())],
+        )?;
+        Ok(())
+    }
+    pub fn scrobble(&self, id: u64, source_id: u64, seconds: u64) -> Result<()> {
+        if self.session.is_empty() || seconds == 0 {
+            return Ok(());
+        }
+        self.get(
+            "/scrobble",
+            "",
+            &[
+                ("id", id.to_string()),
+                (
+                    "sourceid",
+                    if source_id == 0 { id } else { source_id }.to_string(),
+                ),
+                ("time", seconds.to_string()),
+            ],
         )?;
         Ok(())
     }
@@ -722,6 +741,32 @@ mod tests {
     fn empty_song_details_need_no_network_request() {
         let api = Api::new("", String::new()).unwrap();
         assert!(api.details(&[]).unwrap().is_empty());
+    }
+    #[test]
+    fn scrobble_sends_track_source_and_listened_time() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let n = socket.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..n]);
+            assert!(request.starts_with("GET /scrobble?"));
+            assert!(request.contains("id=42"));
+            assert!(request.contains("sourceid=7"));
+            assert!(request.contains("time=31"));
+            let body = r#"{"code":200}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let api = Api::new(&format!("http://{addr}"), "MUSIC_U=fixture".into()).unwrap();
+        api.scrobble(42, 7, 31).unwrap();
+        server.join().unwrap();
     }
 }
 
