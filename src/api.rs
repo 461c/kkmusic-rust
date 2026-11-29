@@ -138,6 +138,7 @@ impl Api {
                     "/cloud/info" => c.cloud_upload_info(&q).await,
                     "/cloud/publish" => c.cloud_publish(&q).await,
                     "/playlist/subscribe" => c.playlist_subscribe(&q).await,
+                    "/playlist/delete" => c.playlist_delete(&q).await,
                     "/album/sub" => c.album_sub(&q).await,
                     "/artist/sub" => c.artist_sub(&q).await,
                     "/song/download/url" => c.song_download_url(&q).await,
@@ -939,6 +940,10 @@ impl Api {
         )?;
         Ok(())
     }
+    pub fn delete_playlist(&self, id: u64) -> Result<()> {
+        self.get("/playlist/delete", "", &[("id", id.to_string())])?;
+        Ok(())
+    }
     pub fn subscribe_album(&self, id: u64, subscribe: bool) -> Result<()> {
         self.get(
             "/album/sub",
@@ -1117,7 +1122,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for request_number in 0..4 {
+            for request_number in 0..5 {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut request = [0; 8192];
                 let n = socket.read(&mut request).unwrap();
@@ -1136,9 +1141,12 @@ mod tests {
                     assert!(request.starts_with("GET /album/sub?"));
                     assert!(request.contains("id=2") && request.contains("t=1"));
                     r#"{"code":200}"#
-                } else {
+                } else if request_number == 3 {
                     assert!(request.starts_with("GET /playlist/tracks?"));
                     assert!(request.contains("op=del") && request.contains("pid=7") && request.contains("tracks=42"));
+                    r#"{"code":200}"#
+                } else {
+                    assert!(request.starts_with("GET /playlist/delete?") && request.contains("id=7"));
                     r#"{"code":200}"#
                 };
                 write!(
@@ -1162,6 +1170,7 @@ mod tests {
         api.subscribe_playlist(7, true).unwrap();
         api.subscribe_album(2, true).unwrap();
         api.remove_track(7, 42).unwrap();
+        api.delete_playlist(7).unwrap();
         server.join().unwrap();
     }
     #[test]

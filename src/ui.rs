@@ -229,10 +229,11 @@ enum Payload {
     Login(i64, String),
     LastFm(String, String),
     Scrobbled,
-    PlaySongs(u64, Vec<Song>),
+    PlaySongs(u64, usize, Vec<Song>),
     CollectionSubscription(u64, bool, bool),
     ArtistSubscription(u64, bool),
     TrackRemoved(u64, u64),
+    PlaylistDeleted(u64),
     Changed(Option<(u64, bool)>),
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -308,6 +309,7 @@ pub struct App {
     lastfm_token: String,
     mine_tab: usize,
     editing_playlist: String,
+    delete_playlist_confirm: Option<Collection>,
     library_query: String,
     playlist_query: String,
     change_busy: bool,
@@ -471,6 +473,7 @@ impl App {
             lastfm_token: String::new(),
             mine_tab: 0,
             editing_playlist: String::new(),
+            delete_playlist_confirm: None,
             library_query: String::new(),
             playlist_query: String::new(),
             change_busy: false,
@@ -941,12 +944,12 @@ impl App {
                     }
                 }
                 Ok(Payload::Scrobbled) => {}
-                Ok(Payload::PlaySongs(source, songs)) => {
+                Ok(Payload::PlaySongs(source, start, songs)) => {
                     if songs.is_empty() {
                         self.status = "歌单中没有可播放的歌曲".into();
                     } else {
                         self.queue = songs;
-                        self.play(ctx, 0);
+                        self.play(ctx, start.min(self.queue.len() - 1));
                         self.source_id = source;
                     }
                 }
@@ -1024,6 +1027,16 @@ impl App {
                     self.fresh.clear();
                     self.load(ctx, false, true);
                     self.status = "已从歌单移除".into();
+                }
+                Ok(Payload::PlaylistDeleted(id)) => {
+                    let mine_key = format!("{}:{}", self.scope, serde_json::to_string(&Page::Mine).unwrap());
+                    if let Some(mine) = self.cache.get_mut(&mine_key) {
+                        mine.covers.retain(|collection| collection.id != id);
+                    }
+                    self.fresh.remove(&mine_key);
+                    self.delete_playlist_confirm = None;
+                    self.go(ctx, Page::Mine);
+                    self.status = "歌单已删除".into();
                 }
                 Ok(Payload::Imported(s)) => {
                     let old_device = self.prefs.device.clone();
@@ -1340,52 +1353,55 @@ impl App {
             );
         }
         if let Some((collection, album)) = play_collection {
-            let target_page = if album {
-                Page::Album(collection.clone())
-            } else {
-                Page::Playlist(collection.clone())
-            };
-            let key = format!(
-                "{}:{}",
-                self.scope,
-                serde_json::to_string(&target_page).unwrap()
-            );
-            if let Some(songs) = self
-                .cache
-                .get(&key)
-                .filter(|content| !content.more)
-                .map(|content| content.songs.clone())
-                .filter(|songs| !songs.is_empty())
-            {
-                self.queue = songs;
-                self.play(ctx, 0);
-                self.source_id = collection.id;
-            } else {
-                let id = collection.id;
-                self.page_id += 1;
-                self.loading = true;
-                self.status = if album {
-                    "正在读取专辑…".into()
-                } else {
-                    "正在读取歌单…".into()
-                };
-                self.task(ctx, Job::Page, self.page_id, move |api| {
-                    let (mut songs, ids) = if album {
-                        (api.album(id)?, Vec::new())
-                    } else {
-                        let (songs, ids, _) = api.playlist(id)?;
-                        (songs, ids)
-                    };
-                    let mut offset = songs.len();
-                    while offset < ids.len() {
-                        let end = (offset + 50).min(ids.len());
-                        songs.extend(api.details(&ids[offset..end])?);
-                        offset = end;
-                    }
-                    Ok(Payload::PlaySongs(id, songs))
-                });
-            }
+            self.play_collection(ctx, collection, album, 0);
         }
+    }
+    fn play_collection(&mut self, ctx: &Context, collection: Collection, album: bool, start: usize) {
+        let target = if album {
+            Page::Album(collection.clone())
+        } else {
+            Page::Playlist(collection.clone())
+        };
+        let key = format!("{}:{}", self.scope, serde_json::to_string(&target).unwrap());
+        if let Some(songs) = self
+            .cache
+            .get(&key)
+            .filter(|content| !content.more)
+            .map(|content| content.songs.clone())
+            .filter(|songs| !songs.is_empty())
+        {
+            self.queue = songs;
+            self.play(ctx, start.min(self.queue.len() - 1));
+            self.source_id = collection.id;
+            return;
+        }
+        if self.prefs.offline {
+            self.status = "完整歌单尚未缓存，联网后可播放".into();
+            return;
+        }
+        let id = collection.id;
+        self.page_id += 1;
+        self.loading = true;
+        self.status = if album {
+            "正在读取专辑…".into()
+        } else {
+            "正在读取歌单…".into()
+        };
+        self.task(ctx, Job::Page, self.page_id, move |api| {
+            let (mut songs, ids, mut offset) = if album {
+                (api.album(id)?, Vec::new(), 0)
+            } else {
+                let (songs, ids, _) = api.playlist(id)?;
+                let offset = ids.len().min(50);
+                (songs, ids, offset)
+            };
+            while offset < ids.len() {
+                let end = (offset + 50).min(ids.len());
+                songs.extend(api.details(&ids[offset..end])?);
+                offset = end;
+            }
+            Ok(Payload::PlaySongs(id, start, songs))
+        });
     }
     fn change(
         &mut self,
@@ -1429,6 +1445,7 @@ impl App {
             })
             .collect::<Vec<_>>();
         let mut play = None;
+        let mut play_collection = None;
         let mut navigate = None;
         let mut enqueue = None;
         let mut remove = None;
@@ -1457,7 +1474,11 @@ impl App {
             _ => None,
         };
         if !queue && !songs.is_empty() && ui.button("▶  播放全部").clicked() {
-            play = Some(0);
+            match self.page() {
+                Page::Playlist(collection) => play_collection = Some((collection, false, 0)),
+                Page::Album(collection) => play_collection = Some((collection, true, 0)),
+                _ => play = Some(0),
+            }
         }
         ui.add_space(8.);
         if search_tracks && !query.is_empty() && visible_songs.is_empty() {
@@ -1480,7 +1501,15 @@ impl App {
                                 )
                                 .clicked()
                             {
-                                play = Some(i);
+                                match self.page() {
+                                    Page::Playlist(collection) => {
+                                        play_collection = Some((collection, false, i))
+                                    }
+                                    Page::Album(collection) => {
+                                        play_collection = Some((collection, true, i))
+                                    }
+                                    _ => play = Some(i),
+                                }
                             }
                             ui.horizontal_wrapped(|ui| {
                                 if song.artists.is_empty() {
@@ -1619,7 +1648,9 @@ impl App {
                 self.index -= 1;
             }
         }
-        if let Some(i) = play {
+        if let Some((collection, album, start)) = play_collection {
+            self.play_collection(ctx, collection, album, start);
+        } else if let Some(i) = play {
             if !queue {
                 self.scrobble(ctx, false);
                 self.source_id = self.source_for_page();
@@ -1984,6 +2015,14 @@ impl App {
                                     }
                                 },
                             );
+                        }
+                        if !album && my_id == Some(details.owner) {
+                            ui.menu_button("更多", |ui| {
+                                if ui.button("删除歌单").clicked() {
+                                    self.delete_playlist_confirm = Some(details.clone());
+                                    ui.close_menu();
+                                }
+                            });
                         }
                     });
                 });
@@ -3534,6 +3573,42 @@ impl eframe::App for App {
                     });
                 }
             });
+        if let Some(collection) = self.delete_playlist_confirm.clone() {
+            let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
+            Window::new("删除歌单")
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(format!("确定删除「{}」吗？此操作无法撤销。", collection.title));
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        ui.add_enabled_ui(
+                            !self.change_busy && !self.prefs.offline && !self.session.is_empty(),
+                            |ui| {
+                                if ui.button("删除").clicked() {
+                                    confirm = true;
+                                }
+                            },
+                        );
+                    });
+                });
+            if !open || cancel {
+                self.delete_playlist_confirm = None;
+            } else if confirm {
+                self.delete_playlist_confirm = None;
+                let id = collection.id;
+                self.change(ctx, move |api| {
+                    api.delete_playlist(id)?;
+                    Ok(Payload::PlaylistDeleted(id))
+                });
+            }
+        }
         if !self.show_lyrics && !matches!(self.page(), Page::Video(..)) {
             self.player(ctx);
         }
