@@ -2146,6 +2146,9 @@ impl App {
                                         Label::new(RichText::new(&title.title).strong()).truncate(),
                                     );
                                     ui.small(&title.artist);
+                                    if !self.pending_audio && !self.status.is_empty() {
+                                        ui.small(RichText::new(&self.status).color(Color32::from_rgb(220, 112, 96)).truncate());
+                                    }
                                 },
                             );
                             if self.pending_audio {
@@ -2744,12 +2747,22 @@ mod tests {
             ..Default::default()
         });
         assert!(app.can_save(&person_page));
+        let artist = Collection {
+            id: 17,
+            title: "歌手".into(),
+            cover: String::new(),
+            ..Default::default()
+        };
         for page in [
             Page::Explore("全部".into()),
+            Page::NewAlbums,
             Page::Mine,
             Page::Settings,
             Page::Queue,
             Page::People,
+            Page::Artist(artist.clone()),
+            Page::ArtistAlbums(artist.clone()),
+            Page::ArtistVideos(artist),
             person_page,
         ] {
             app.go(&ctx, page);
