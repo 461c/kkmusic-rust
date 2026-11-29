@@ -109,6 +109,7 @@ impl Api {
                     "/login/status" => c.login_status(&q).await,
                     "/user/cloud" => c.user_cloud(&q).await,
                     "/user/cloud/del" => c.user_cloud_del(&q).await,
+                    "/user/cloud/detail" => c.user_cloud_detail(&q).await,
                     "/song/download/url" => c.song_download_url(&q).await,
                     "/song/url" => c.song_url(&q).await,
                     "backup/check" => c.cloud_upload_check(&q).await,
@@ -345,6 +346,64 @@ impl Api {
     }
     pub fn fm(&self) -> Result<Vec<Song>> {
         songs(&self.get("/personal_fm", "", &[])?["data"])
+    }
+    pub fn cloud(&self, offset: usize) -> Result<(Vec<Song>, bool)> {
+        let response = self.get(
+            "/user/cloud",
+            "",
+            &[("limit", "50".into()), ("offset", offset.to_string())],
+        )?;
+        let data = &response["data"];
+        let rows = response["data"]
+            .as_array()
+            .or_else(|| data["data"].as_array())
+            .or_else(|| data["cloudSongList"].as_array())
+            .or_else(|| data["list"].as_array())
+            .ok_or("云盘歌曲数据不可用")?;
+        let mut tracks = Vec::new();
+        let mut ids = Vec::new();
+        for row in rows {
+            let song = row
+                .get("simpleSong")
+                .or_else(|| row.get("song"))
+                .unwrap_or(row);
+            if let Some(parsed) = Song::parse(song) {
+                ids.push(parsed.id);
+                tracks.push(parsed);
+            } else if let Some(id) = row["songId"].as_u64().or_else(|| row["id"].as_u64()) {
+                ids.push(id);
+            }
+        }
+        if tracks.is_empty() && !ids.is_empty() {
+            let detail = self.get(
+                "/user/cloud/detail",
+                "",
+                &[("id", ids.iter().map(u64::to_string).collect::<Vec<_>>().join(","))],
+            )?;
+            let list = detail["data"]
+                .as_array()
+                .or_else(|| detail["data"]["data"].as_array())
+                .ok_or("云盘曲目详情不可用")?;
+            tracks = list
+                .iter()
+                .filter_map(|row| {
+                    row.get("simpleSong")
+                        .or_else(|| row.get("song"))
+                        .and_then(Song::parse)
+                        .or_else(|| Song::parse(row))
+                })
+                .collect();
+        }
+        let more = response["more"]
+            .as_bool()
+            .or(data["more"].as_bool())
+            .or(data["hasMore"].as_bool())
+            .unwrap_or(rows.len() == 50);
+        Ok((tracks, more))
+    }
+    pub fn cloud_delete(&self, id: u64) -> Result<()> {
+        self.get("/user/cloud/del", "", &[("id", id.to_string())])?;
+        Ok(())
     }
     pub fn fm_trash(&self, id: u64) -> Result<()> {
         self.get(
@@ -766,6 +825,33 @@ mod tests {
         });
         let api = Api::new(&format!("http://{addr}"), "MUSIC_U=fixture".into()).unwrap();
         api.scrobble(42, 7, 31).unwrap();
+        server.join().unwrap();
+    }
+    #[test]
+    fn cloud_list_reads_song_metadata_and_pagination() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let n = socket.read(&mut request).unwrap();
+            assert!(
+                String::from_utf8_lossy(&request[..n]).starts_with("GET /user/cloud?")
+            );
+            let body = r#"{"code":200,"data":{"data":[{"simpleSong":{"id":42,"name":"Cloud track","ar":[{"name":"Artist"}],"al":{"id":3,"name":"Album","picUrl":"https://img.example/cover.jpg"},"dt":91000}}],"hasMore":false}}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let api = Api::new(&format!("http://{addr}"), "MUSIC_U=fixture".into()).unwrap();
+        let (tracks, more) = api.cloud(0).unwrap();
+        assert_eq!(tracks[0].title, "Cloud track");
+        assert_eq!(tracks[0].cover, "https://img.example/cover.jpg");
+        assert!(!more);
         server.join().unwrap();
     }
 }

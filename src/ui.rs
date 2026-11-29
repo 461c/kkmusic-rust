@@ -18,6 +18,7 @@ enum Page {
     NewAlbums,
     Mine,
     LikedSongs,
+    Cloud,
     People,
     Profile(u64, Section),
     Albums,
@@ -471,7 +472,9 @@ impl App {
         {
             return;
         }
-        if matches!(page, Page::Mine | Page::LikedSongs) && self.session.is_empty() {
+        if matches!(page, Page::Mine | Page::LikedSongs | Page::Cloud)
+            && self.session.is_empty()
+        {
             return;
         }
         if let Page::Video(id, _) = page {
@@ -535,6 +538,12 @@ impl App {
                         c.offset = end;
                     }
                     c.more = c.offset < c.ids.len();
+                }
+                Page::Cloud => {
+                    let (tracks, more) = api.cloud(c.offset)?;
+                    c.offset += tracks.len();
+                    c.songs.extend(tracks);
+                    c.more = more;
                 }
                 Page::Albums => c.covers = api.albums()?,
                 Page::Profile(id, section) => {
@@ -853,7 +862,7 @@ impl App {
                         self.content.offset = self.content.offset.saturating_sub(1);
                     }
                     self.fresh.clear();
-                    if matches!(self.page(), Page::Mine | Page::Playlist(_)) {
+                    if matches!(self.page(), Page::Mine | Page::Playlist(_) | Page::Cloud) {
                         self.load(ctx, false, true);
                     }
                     self.status = "已保存".into();
@@ -1007,7 +1016,7 @@ impl App {
                         if ui.selectable_label(matches!(self.page(), Page::NewAlbums), "新专辑").clicked() {
                             self.go(ctx, Page::NewAlbums);
                         }
-                    if ui.selectable_label(matches!(self.page(), Page::Mine | Page::LikedSongs | Page::Profile(..) | Page::Albums | Page::People | Page::Playlist(_) | Page::Album(_)), "音乐库").clicked() {
+                    if ui.selectable_label(matches!(self.page(), Page::Mine | Page::LikedSongs | Page::Cloud | Page::Profile(..) | Page::Albums | Page::People | Page::Playlist(_) | Page::Album(_)), "音乐库").clicked() {
                         self.go(ctx, Page::Mine);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1092,6 +1101,7 @@ impl App {
         let mut navigate = None;
         let mut enqueue = None;
         let mut remove = None;
+        let mut cloud_delete = None;
         let mut fav = None;
         let mut add = None;
         let mine = self.cache.get(&format!(
@@ -1194,6 +1204,14 @@ impl App {
                             enqueue = Some((song.clone(), false));
                             ui.close_menu();
                         }
+                        if matches!(self.page(), Page::Cloud)
+                            && !self.change_busy
+                            && !self.prefs.offline
+                            && ui.button("从云盘删除").clicked()
+                        {
+                            cloud_delete = Some(song.id);
+                            ui.close_menu();
+                        }
                         if queue && ui.button("移出队列").clicked() {
                             remove = Some(i);
                             ui.close_menu();
@@ -1211,6 +1229,12 @@ impl App {
         if let Some((p, id)) = add {
             self.change(ctx, move |api| {
                 api.add_track(p, id)?;
+                Ok(Payload::Changed(None))
+            });
+        }
+        if let Some(id) = cloud_delete {
+            self.change(ctx, move |api| {
+                api.cloud_delete(id)?;
                 Ok(Payload::Changed(None))
             });
         }
@@ -1341,6 +1365,9 @@ impl App {
                     if ui.button("喜欢的音乐").clicked() {
                         self.go(ctx, Page::LikedSongs);
                     }
+                    if ui.button("云盘").clicked() {
+                        self.go(ctx, Page::Cloud);
+                    }
                     ui.horizontal(|ui| {
                         ui.add(
                             TextEdit::singleline(&mut self.editing_playlist)
@@ -1416,6 +1443,11 @@ impl App {
                 } else {
                     self.songs(ui, ctx);
                 }
+            }
+            Page::Cloud => {
+                ui.heading(RichText::new("云盘").size(36.).strong());
+                ui.add_space(18.);
+                self.songs(ui, ctx);
             }
             Page::Albums => {
                 ui.heading("收藏专辑");
@@ -1676,6 +1708,7 @@ impl App {
                 continue;
             };
             let (id, label, album) = match page {
+                Page::Cloud => (0, "云盘".to_owned(), false),
                 Page::Playlist(p)
                     if playlists
                         .iter()
@@ -1686,7 +1719,9 @@ impl App {
                 Page::Album(p) if albums.iter().any(|a| a.id == p.id) => (p.id, p.title, true),
                 _ => continue,
             };
-            covered.insert((id, album));
+            if id != 0 {
+                covered.insert((id, album));
+            }
             for song in &c.songs {
                 if [
                     song.title.as_str(),
@@ -2724,7 +2759,7 @@ impl eframe::App for App {
         }
         let page = self.page();
         let eligible = match &page {
-            Page::Mine | Page::Albums => true,
+            Page::Mine | Page::Albums | Page::Cloud => true,
             Page::Profile(..) => self.can_save(&page),
             Page::Playlist(p) | Page::Album(p) => {
                 let parent = if matches!(page, Page::Album(_)) {
@@ -2860,6 +2895,7 @@ mod tests {
             Page::Explore("全部".into()),
             Page::NewAlbums,
             Page::LikedSongs,
+            Page::Cloud,
             Page::Mine,
             Page::Settings,
             Page::Queue,
