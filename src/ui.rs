@@ -231,6 +231,7 @@ enum Payload {
     Scrobbled,
     PlaySongs(u64, Vec<Song>),
     CollectionSubscription(u64, bool, bool),
+    ArtistSubscription(u64, bool),
     Changed(Option<(u64, bool)>),
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -657,7 +658,11 @@ impl App {
                 Page::Search(s) => c.songs = api.search(&s)?,
                 Page::SearchCards(s, k) => c.covers = api.search_cards(&s, k)?,
                 Page::Album(p) => c.songs = api.album(p.id)?,
-                Page::Artist(p) => c.songs = api.artist(p.id)?,
+                Page::Artist(p) => {
+                    let (songs, artist) = api.artist(p.id)?;
+                    c.songs = songs;
+                    c.collection = Some(artist);
+                }
                 Page::ArtistAlbums(p) => {
                     let list = api.artist_albums(p.id, c.offset)?;
                     c.more = list.len() == 50;
@@ -986,6 +991,21 @@ impl App {
                         "已取消收藏".into()
                     };
                 }
+                Ok(Payload::ArtistSubscription(id, subscribed)) => {
+                    if let Some(page) = self.history.get_mut(self.at) {
+                        match page {
+                            Page::Artist(p) | Page::ArtistAlbums(p) | Page::ArtistVideos(p)
+                                if p.id == id => p.subscribed = subscribed,
+                            _ => {}
+                        }
+                    }
+                    if let Some(artist) = &mut self.content.collection {
+                        artist.subscribed = subscribed;
+                    }
+                    self.fresh.clear();
+                    self.load(ctx, false, true);
+                    self.status = if subscribed { "已关注歌手" } else { "已取消关注" }.into();
+                }
                 Ok(Payload::Imported(s)) => {
                     let old_device = self.prefs.device.clone();
                     self.prefs.import_portable(&s.settings);
@@ -1057,6 +1077,14 @@ impl App {
                         self.favorite_ids = Some(ids.iter().copied().collect());
                     }
                     if self.can_save(&self.page()) {
+                        if let (Some(Page::Artist(page)), Some(artist)) =
+                            (self.history.get_mut(self.at), v.collection.as_ref())
+                        {
+                            page.subscribed = artist.subscribed;
+                            page.description = artist.description.clone();
+                            page.title.clone_from(&artist.title);
+                            page.cover.clone_from(&artist.cover);
+                        }
                         if matches!(self.page(), Page::Album(_) | Page::Playlist(_)) {
                             if let Some(old) = self.cache.get(&self.key()) {
                                 let known: std::collections::HashSet<_> = v
@@ -1925,10 +1953,35 @@ impl App {
                 ui.add_space(16.);
                 self.songs(ui, ctx);
             }
-            Page::Artist(p) => {
+            Page::Artist(p) | Page::ArtistAlbums(p) | Page::ArtistVideos(p) => {
+                let main = matches!(&page, Page::Artist(_));
+                let details = self.content.collection.clone().unwrap_or_else(|| p.clone());
                 ui.horizontal(|ui| {
-                    cover(ui, &p.cover, vec2(160., 160.), !self.prefs.offline);
-                    ui.heading(&p.title);
+                    cover(
+                        ui,
+                        &details.cover,
+                        vec2(if main { 160. } else { 100. }, if main { 160. } else { 100. }),
+                        !self.prefs.offline,
+                    );
+                    ui.vertical(|ui| {
+                        ui.heading(&details.title);
+                        if main && !details.description.is_empty() {
+                            ui.label(&details.description);
+                        }
+                        ui.add_enabled_ui(
+                            !self.session.is_empty() && !self.prefs.offline && !self.change_busy,
+                            |ui| {
+                                if ui.button(if details.subscribed { "取消关注" } else { "关注歌手" }).clicked() {
+                                    let id = p.id;
+                                    let next = !details.subscribed;
+                                    self.change(ctx, move |api| {
+                                        api.subscribe_artist(id, next)?;
+                                        Ok(Payload::ArtistSubscription(id, next))
+                                    });
+                                }
+                            },
+                        );
+                    });
                 });
                 ui.horizontal(|ui| {
                     if ui.button("热门歌曲").clicked() {
@@ -1941,25 +1994,11 @@ impl App {
                         self.go(ctx, Page::ArtistVideos(p.clone()));
                     }
                 });
-                self.songs(ui, ctx);
-            }
-            Page::ArtistAlbums(p) | Page::ArtistVideos(p) => {
-                ui.horizontal(|ui| {
-                    cover(ui, &p.cover, vec2(100., 100.), !self.prefs.offline);
-                    ui.heading(&p.title);
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("热门歌曲").clicked() {
-                        self.go(ctx, Page::Artist(p.clone()));
-                    }
-                    if ui.button("专辑").clicked() {
-                        self.go(ctx, Page::ArtistAlbums(p.clone()));
-                    }
-                    if ui.button("MV").clicked() {
-                        self.go(ctx, Page::ArtistVideos(p.clone()));
-                    }
-                });
-                self.covers(ui, ctx);
+                if main {
+                    self.songs(ui, ctx);
+                } else {
+                    self.covers(ui, ctx);
+                }
             }
             Page::Search(s) | Page::SearchCards(s, _) => {
                 ui.heading(format!("搜索「{s}」"));

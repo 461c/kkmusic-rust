@@ -98,9 +98,17 @@ impl Collection {
             play_count: v["playCount"].as_u64().or_else(|| v["play_count"].as_u64()).unwrap_or(0),
             track_count: v["trackCount"].as_u64().or_else(|| v["size"].as_u64()).unwrap_or(0),
             publish_time: v["publishTime"].as_u64().unwrap_or(0),
-            description: v["description"].as_str().unwrap_or_default().to_owned(),
+            description: v["description"]
+                .as_str()
+                .or_else(|| v["briefDesc"].as_str())
+                .or_else(|| v["brief"].as_str())
+                .unwrap_or_default()
+                .to_owned(),
             privacy: v["privacy"].as_u64().unwrap_or(0),
-            subscribed: v["subscribed"].as_bool().unwrap_or(false),
+            subscribed: v["subscribed"]
+                .as_bool()
+                .or_else(|| v["followed"].as_bool())
+                .unwrap_or(false),
             id: v["id"].as_u64()?,
             title: v["name"].as_str()?.into(),
             cover: v
@@ -253,6 +261,16 @@ mod tests {
             "id": 2, "title": "旧缓存", "cover": ""
         })).unwrap();
         assert_eq!(cached.play_count, 0);
+        let artist = Collection::parse(&serde_json::json!({
+            "id": 3,
+            "name": "歌手",
+            "picUrl": "https://example.test/artist.jpg",
+            "briefDesc": "歌手简介",
+            "followed": true
+        })).unwrap();
+        assert_eq!(artist.description, "歌手简介");
+        assert!(artist.subscribed);
+        assert_eq!(artist.cover, "https://example.test/artist.jpg");
     }
 }
 

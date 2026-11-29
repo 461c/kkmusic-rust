@@ -139,6 +139,7 @@ impl Api {
                     "/cloud/publish" => c.cloud_publish(&q).await,
                     "/playlist/subscribe" => c.playlist_subscribe(&q).await,
                     "/album/sub" => c.album_sub(&q).await,
+                    "/artist/sub" => c.artist_sub(&q).await,
                     "/song/download/url" => c.song_download_url(&q).await,
                     "/song/url" => c.song_url(&q).await,
                     "backup/check" => c.cloud_upload_check(&q).await,
@@ -338,14 +339,14 @@ impl Api {
         let v = self.get("/album", &format!("/album/{id}"), &[("id", id.to_string())])?;
         songs(v.get("songs").unwrap_or(&v["album"]["songs"]))
     }
-    pub fn artist(&self, id: u64) -> Result<Vec<Song>> {
-        songs(
-            &self.get(
-                "/artists",
-                &format!("/artist/{id}"),
-                &[("id", id.to_string())],
-            )?["hotSongs"],
-        )
+    pub fn artist(&self, id: u64) -> Result<(Vec<Song>, Collection)> {
+        let v = self.get(
+            "/artists",
+            &format!("/artist/{id}"),
+            &[("id", id.to_string())],
+        )?;
+        let artist = Collection::parse(&v["artist"]).ok_or("歌手资料不可用")?;
+        Ok((songs(&v["hotSongs"])?, artist))
     }
     pub fn artist_albums(&self, id: u64, offset: usize) -> Result<Vec<Collection>> {
         let v = self.get(
@@ -949,6 +950,17 @@ impl Api {
         )?;
         Ok(())
     }
+    pub fn subscribe_artist(&self, id: u64, subscribe: bool) -> Result<()> {
+        self.get(
+            "/artist/sub",
+            "",
+            &[
+                ("id", id.to_string()),
+                ("t", if subscribe { "1" } else { "0" }.into()),
+            ],
+        )?;
+        Ok(())
+    }
     pub fn add_track(&self, playlist: u64, song: u64) -> Result<()> {
         self.get(
             "/playlist/tracks",
@@ -1133,6 +1145,42 @@ mod tests {
         assert!(collection.subscribed);
         api.subscribe_playlist(7, true).unwrap();
         api.subscribe_album(2, true).unwrap();
+        server.join().unwrap();
+    }
+    #[test]
+    fn artist_details_and_follow_use_custom_service() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for request_number in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = [0; 8192];
+                let n = socket.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..n]);
+                let body = if request_number == 0 {
+                    assert!(request.starts_with("GET /artist/23?"));
+                    r#"{"code":200,"artist":{"id":23,"name":"歌手","picUrl":"https://example.test/a.jpg","briefDesc":"简介","followed":false},"hotSongs":[{"id":1,"name":"曲目","ar":[],"dt":1000}]}"#
+                } else {
+                    assert!(request.starts_with("GET /artist/sub?"));
+                    assert!(request.contains("id=23") && request.contains("t=1"));
+                    r#"{"code":200}"#
+                };
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        let api = Api::new(&format!("http://{addr}"), String::new()).unwrap();
+        let (songs, artist) = api.artist(23).unwrap();
+        assert_eq!(songs.len(), 1);
+        assert_eq!(artist.title, "歌手");
+        assert_eq!(artist.description, "简介");
+        assert!(!artist.subscribed);
+        api.subscribe_artist(23, true).unwrap();
         server.join().unwrap();
     }
     #[test]
