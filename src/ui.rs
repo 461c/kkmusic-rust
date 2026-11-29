@@ -230,6 +230,8 @@ pub struct App {
     close_dialog: bool,
     #[cfg(windows)]
     quitting: bool,
+    #[cfg(windows)]
+    hidden: bool,
     focus_search: bool,
     saved_people: HashMap<u64, Vec<Person>>,
     identity_id: String,
@@ -365,6 +367,8 @@ impl App {
             close_dialog: false,
             #[cfg(windows)]
             quitting: false,
+            #[cfg(windows)]
+            hidden: false,
             focus_search: false,
             saved_people: cc
                 .storage
@@ -2356,30 +2360,73 @@ impl eframe::App for App {
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         #[cfg(windows)]
-        while let Some(a) = self.desktop.as_ref().and_then(|d| d.next()) {
+        {
             use crate::desktop::Action::*;
-            match a {
-                Play => self.toggle(ctx),
-                Previous => self.advance(ctx, -1, false),
-                Next => self.advance(ctx, 1, false),
-                Restore => crate::desktop::restore(ctx),
-                Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-                Minimize => {
-                    if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
-                        crate::desktop::restore(ctx);
-                    } else {
-                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            let mut actions = Vec::new();
+            while let Some(a) = self.desktop.as_ref().and_then(|d| d.next()) {
+                actions.push(a);
+            }
+            if !ctx.wants_keyboard_input() {
+                for (key, action) in [
+                    (Key::P, Play),
+                    (Key::ArrowLeft, Previous),
+                    (Key::ArrowRight, Next),
+                    (Key::ArrowUp, Louder),
+                    (Key::ArrowDown, Quieter),
+                    (Key::L, Like),
+                    (Key::M, Minimize),
+                ] {
+                    if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, key)) {
+                        actions.push(action);
                     }
                 }
-                Louder | Quieter => {
-                    self.prefs.volume = (self.prefs.volume
-                        + if matches!(a, Louder) { 0.1 } else { -0.1 })
-                    .clamp(0., 1.);
-                    if let Some(s) = self.output.as_ref().and_then(|o| o.sink.as_ref()) {
-                        s.set_volume(self.prefs.volume);
+            }
+            for a in actions {
+                match a {
+                    Play => self.toggle(ctx),
+                    Previous => self.advance(ctx, -1, false),
+                    Next => self.advance(ctx, 1, false),
+                    Restore => {
+                        self.hidden = false;
+                        crate::desktop::restore(ctx);
+                    }
+                    Repeat => self.prefs.repeat = (self.prefs.repeat + 1) % 3,
+                    Like => {
+                        if let (Some(song), Some(ids)) =
+                            (self.queue.get(self.index), &self.favorite_ids)
+                        {
+                            let id = song.id;
+                            let like = !ids.contains(&id);
+                            self.change(ctx, move |api| {
+                                api.favorite(id, like)?;
+                                Ok(Payload::Changed(Some((id, like))))
+                            });
+                        }
+                    }
+                    Quit => {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                    Minimize => {
+                        if self.hidden || ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+                            self.hidden = false;
+                            crate::desktop::restore(ctx);
+                        } else {
+                            if self.desktop.is_some() {
+                                self.hidden = true;
+                                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                            } else {
+                                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                            }
+                        }
+                    }
+                    Louder | Quieter => {
+                        self.prefs.volume = (self.prefs.volume
+                            + if matches!(a, Louder) { 0.1 } else { -0.1 })
+                        .clamp(0., 1.);
+                        if let Some(s) = self.output.as_ref().and_then(|o| o.sink.as_ref()) {
+                            s.set_volume(self.prefs.volume);
+                        }
                     }
                 }
             }
@@ -2394,6 +2441,7 @@ impl eframe::App for App {
                     "退出" => {}
                     "收起到托盘" => {
                         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                        self.hidden = true;
                         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                     }
                     _ => {
@@ -2411,6 +2459,7 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             if ui.button("收起到托盘").clicked() {
                                 self.close_dialog = false;
+                                self.hidden = true;
                                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                             }
                             if ui.button("退出").clicked() {
@@ -2436,6 +2485,23 @@ impl eframe::App for App {
         }
         self.events(ctx);
         self.poll_manual();
+        #[cfg(windows)]
+        if let Some(d) = &mut self.desktop {
+            let song = self.queue.get(self.index);
+            let liked = song
+                .and_then(|s| self.favorite_ids.as_ref().map(|ids| ids.contains(&s.id)))
+                .filter(|_| !self.prefs.offline && !self.change_busy && !self.session.is_empty());
+            let playing = self
+                .output
+                .as_ref()
+                .and_then(|o| o.sink.as_ref())
+                .is_some_and(|s| !s.is_paused() && !s.empty());
+            d.update_track(
+                song.map_or("YesPlayMusic", |s| s.title.as_str()),
+                playing,
+                liked,
+            );
+        }
         let page = self.page();
         let eligible = match &page {
             Page::Mine | Page::Albums => true,

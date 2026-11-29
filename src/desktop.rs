@@ -15,13 +15,20 @@ pub enum Action {
     Play,
     Previous,
     Next,
+    Like,
+    Repeat,
     Louder,
     Quieter,
     Minimize,
     Quit,
 }
 pub struct Desktop {
-    _tray: TrayIcon,
+    tray: TrayIcon,
+    play_item: MenuItem,
+    like_item: MenuItem,
+    tooltip: String,
+    playing: bool,
+    liked: Option<bool>,
     _hotkeys: Option<GlobalHotKeyManager>,
     actions: Receiver<Action>,
 }
@@ -35,16 +42,24 @@ impl Desktop {
             }
         };
         let menu = Menu::new();
+        let play_item = MenuItem::with_id("play", "播放", true, None);
+        let like_item = MenuItem::with_id("like", "加入喜欢", false, None);
         let items = [
             ("restore", "显示主窗口", Action::Restore),
             ("play", "播放 / 暂停", Action::Play),
             ("prev", "上一首", Action::Previous),
             ("next", "下一首", Action::Next),
+            ("repeat", "循环播放", Action::Repeat),
+            ("like", "加入喜欢", Action::Like),
             ("quit", "退出", Action::Quit),
         ];
         for (id, title, _) in items {
-            menu.append(&MenuItem::with_id(id, title, true, None))
-                .map_err(|e| e.to_string())?;
+            let item = match id {
+                "play" => play_item.clone(),
+                "like" => like_item.clone(),
+                _ => MenuItem::with_id(id, title, true, None),
+            };
+            menu.append(&item).map_err(|e| e.to_string())?;
         }
         let emit = send(ctx.clone(), tx.clone());
         MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
@@ -87,6 +102,7 @@ impl Desktop {
                 (Code::ArrowUp, Action::Louder),
                 (Code::ArrowDown, Action::Quieter),
                 (Code::KeyM, Action::Minimize),
+                (Code::KeyL, Action::Like),
             ] {
                 let key = HotKey::new(Some(Modifiers::ALT | Modifiers::CONTROL), key);
                 if m.register(key).is_ok() {
@@ -103,10 +119,34 @@ impl Desktop {
             }));
         }
         Ok(Self {
-            _tray: tray,
+            tray,
+            play_item,
+            like_item,
+            tooltip: "YesPlayMusic".into(),
+            playing: false,
+            liked: None,
             _hotkeys: manager,
             actions,
         })
+    }
+    pub fn update_track(&mut self, tooltip: &str, playing: bool, liked: Option<bool>) {
+        if self.tooltip != tooltip && self.tray.set_tooltip(Some(tooltip)).is_ok() {
+            self.tooltip = tooltip.into();
+        }
+        if self.playing != playing {
+            self.play_item
+                .set_text(if playing { "暂停" } else { "播放" });
+            self.playing = playing;
+        }
+        if self.liked != liked {
+            self.like_item.set_enabled(liked.is_some());
+            self.like_item.set_text(if liked == Some(true) {
+                "取消喜欢"
+            } else {
+                "加入喜欢"
+            });
+            self.liked = liked;
+        }
     }
     pub fn next(&self) -> Option<Action> {
         self.actions.try_recv().ok()
