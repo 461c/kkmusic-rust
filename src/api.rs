@@ -339,8 +339,12 @@ impl Api {
         Ok(u.into())
     }
     pub fn album(&self, id: u64) -> Result<Vec<Song>> {
+        self.album_with_details(id).map(|(songs, _)| songs)
+    }
+    pub fn album_with_details(&self, id: u64) -> Result<(Vec<Song>, Option<Collection>)> {
         let v = self.get("/album", &format!("/album/{id}"), &[("id", id.to_string())])?;
-        songs(v.get("songs").unwrap_or(&v["album"]["songs"]))
+        let details = Collection::parse(v.get("album").unwrap_or(&v));
+        Ok((songs(v.get("songs").unwrap_or(&v["album"]["songs"]))?, details))
     }
     pub fn artist(&self, id: u64) -> Result<(Vec<Song>, Collection)> {
         let v = self.get(
@@ -1248,6 +1252,28 @@ mod tests {
         assert_eq!(followed.len(), 1);
         assert_eq!(followed[0].title, "歌手");
         assert!(followed[0].subscribed);
+        server.join().unwrap();
+    }
+    #[test]
+    fn album_response_includes_clickable_artist_metadata() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 8192];
+            let n = socket.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..n]);
+            assert!(request.starts_with("GET /album?") && request.contains("id=4"));
+            let body = r#"{"code":200,"album":{"id":4,"name":"专辑","picUrl":"https://example.test/cover.jpg","description":"介绍","artists":[{"id":8,"name":"歌手"}],"publishTime":1609459200000,"songs":[{"id":9,"name":"曲目","ar":[],"dt":1000}]}}"#;
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+        });
+        let api = Api::new(&format!("http://{addr}"), String::new()).unwrap();
+        let (songs, album) = api.album_with_details(4).unwrap();
+        assert_eq!(songs.len(), 1);
+        let album = album.unwrap();
+        assert_eq!(album.title, "专辑");
+        assert_eq!(album.artists, [crate::model::ArtistRef { id: 8, name: "歌手".into() }]);
+        assert_eq!(album.description, "介绍");
         server.join().unwrap();
     }
     #[test]

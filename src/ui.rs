@@ -672,7 +672,11 @@ impl App {
                 }
                 Page::Search(s) => c.songs = api.search(&s)?,
                 Page::SearchCards(s, k) => c.covers = api.search_cards(&s, k)?,
-                Page::Album(p) => c.songs = api.album(p.id)?,
+                Page::Album(p) => {
+                    let (songs, details) = api.album_with_details(p.id)?;
+                    c.songs = songs;
+                    c.collection = details;
+                }
                 Page::Artist(p) => {
                     let (songs, artist) = api.artist(p.id)?;
                     c.songs = songs;
@@ -2007,7 +2011,12 @@ impl App {
                 let mut artist_to_open = None;
                 let mut creator_to_open = None;
                 ui.horizontal_top(|ui| {
-                    cover(ui, &p.cover, vec2(204., 204.), !self.prefs.offline);
+                    cover(
+                        ui,
+                        if details.cover.is_empty() { &p.cover } else { &details.cover },
+                        vec2(204., 204.),
+                        !self.prefs.offline,
+                    );
                     ui.vertical(|ui| {
                         ui.label(if album { "专辑" } else { "歌单" });
                         ui.heading(RichText::new(&details.title).size(32.).strong());
