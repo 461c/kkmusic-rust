@@ -17,6 +17,7 @@ enum Page {
     Explore(String),
     NewAlbums,
     Mine,
+    LikedSongs,
     People,
     Profile(u64, Section),
     Albums,
@@ -517,6 +518,16 @@ impl App {
                     c.covers = api.user_playlists(me.id)?;
                     c.person = Some(me);
                 }
+                Page::LikedSongs => {
+                    if !more {
+                        let me = api.me()?;
+                        c.ids = api.favorite_ids(me.id)?;
+                    }
+                    let end = (c.offset + 50).min(c.ids.len());
+                    c.songs.extend(api.details(&c.ids[c.offset..end])?);
+                    c.offset = end;
+                    c.more = c.offset < c.ids.len();
+                }
                 Page::Albums => c.covers = api.albums()?,
                 Page::Profile(id, section) => {
                     if !more {
@@ -794,6 +805,11 @@ impl App {
                             ids.remove(&id);
                         }
                     }
+                    if let Some((id, false)) = fav.filter(|_| self.page() == Page::LikedSongs) {
+                        self.content.ids.retain(|song_id| *song_id != id);
+                        self.content.songs.retain(|song| song.id != id);
+                        self.content.offset = self.content.offset.saturating_sub(1);
+                    }
                     self.fresh.clear();
                     if matches!(self.page(), Page::Mine | Page::Playlist(_)) {
                         self.load(ctx, false, true);
@@ -949,7 +965,7 @@ impl App {
                         if ui.selectable_label(matches!(self.page(), Page::NewAlbums), "新专辑").clicked() {
                             self.go(ctx, Page::NewAlbums);
                         }
-                    if ui.selectable_label(matches!(self.page(), Page::Mine | Page::Profile(..) | Page::Albums | Page::People | Page::Playlist(_) | Page::Album(_)), "音乐库").clicked() {
+                    if ui.selectable_label(matches!(self.page(), Page::Mine | Page::LikedSongs | Page::Profile(..) | Page::Albums | Page::People | Page::Playlist(_) | Page::Album(_)), "音乐库").clicked() {
                         self.go(ctx, Page::Mine);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1278,6 +1294,9 @@ impl App {
                         self.go(ctx, Page::Settings);
                     }
                 } else if let Some(person) = person {
+                    if ui.button("喜欢的音乐").clicked() {
+                        self.go(ctx, Page::LikedSongs);
+                    }
                     ui.horizontal(|ui| {
                         ui.add(
                             TextEdit::singleline(&mut self.editing_playlist)
@@ -1340,6 +1359,11 @@ impl App {
                 ui.heading(RichText::new("新专辑").size(36.).strong());
                 ui.add_space(18.);
                 self.covers(ui, ctx);
+            }
+            Page::LikedSongs => {
+                ui.heading(RichText::new("喜欢的音乐").size(36.).strong());
+                ui.add_space(18.);
+                self.songs(ui, ctx);
             }
             Page::Albums => {
                 ui.heading("收藏专辑");
@@ -2756,6 +2780,7 @@ mod tests {
         for page in [
             Page::Explore("全部".into()),
             Page::NewAlbums,
+            Page::LikedSongs,
             Page::Mine,
             Page::Settings,
             Page::Queue,
