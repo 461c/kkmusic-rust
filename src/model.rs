@@ -81,6 +81,8 @@ pub struct Collection {
     pub subscribed: bool,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub artists: Vec<ArtistRef>,
     pub id: u64,
     pub title: String,
     pub cover: String,
@@ -118,6 +120,18 @@ impl Collection {
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect(),
+            artists: v["artists"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(v.get("artist").into_iter())
+                .filter_map(|artist| {
+                    Some(ArtistRef {
+                        id: artist["id"].as_u64()?,
+                        name: artist["name"].as_str()?.to_owned(),
+                    })
+                })
+                .collect(),
             id: v["id"].as_u64()?,
             title: v["name"].as_str()?.into(),
             cover: v
@@ -130,6 +144,11 @@ impl Collection {
                 .into(),
         })
     }
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ArtistRef {
+    pub id: u64,
+    pub name: String,
 }
 pub fn lrc(input: &str) -> Vec<(f32, String)> {
     let mut rows = Vec::new();
@@ -268,6 +287,12 @@ mod tests {
         assert_eq!(playlist.privacy, 10);
         assert!(playlist.subscribed);
         assert_eq!(playlist.cover, "https://example.test/cover.jpg");
+        let album = Collection::parse(&serde_json::json!({
+            "id": 4,
+            "name": "专辑",
+            "artists": [{"id": 8, "name": "歌手"}]
+        })).unwrap();
+        assert_eq!(album.artists, [ArtistRef { id: 8, name: "歌手".into() }]);
         let cached: Collection = serde_json::from_value(serde_json::json!({
             "id": 2, "title": "旧缓存", "cover": ""
         })).unwrap();

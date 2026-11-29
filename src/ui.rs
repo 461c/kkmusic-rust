@@ -2004,17 +2004,41 @@ impl App {
                     details.subscribed || p.subscribed
                 };
                 let can_subscribe = album || my_id != Some(details.owner);
+                let mut artist_to_open = None;
+                let mut creator_to_open = None;
                 ui.horizontal_top(|ui| {
                     cover(ui, &p.cover, vec2(204., 204.), !self.prefs.offline);
                     ui.vertical(|ui| {
                         ui.label(if album { "专辑" } else { "歌单" });
                         ui.heading(RichText::new(&details.title).size(32.).strong());
-                        if !details.subtitle.is_empty() {
-                            ui.label(if album {
-                                format!("艺术家：{}", details.subtitle)
-                            } else {
-                                format!("创建者：{}", details.subtitle)
+                        if album && !details.artists.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("艺术家：");
+                                for artist in &details.artists {
+                                    if ui.link(&artist.name).clicked() {
+                                        artist_to_open = Some(Collection {
+                                            id: artist.id,
+                                            title: artist.name.clone(),
+                                            ..Default::default()
+                                        });
+                                    }
+                                }
                             });
+                        } else if !details.subtitle.is_empty() {
+                            if !album && details.owner > 0 {
+                                if ui
+                                    .small_button(format!("创建者：{}", details.subtitle))
+                                    .clicked()
+                                {
+                                    creator_to_open = Some(details.owner);
+                                }
+                            } else {
+                                ui.label(if album {
+                                    format!("艺术家：{}", details.subtitle)
+                                } else {
+                                    format!("创建者：{}", details.subtitle)
+                                });
+                            }
                         }
                         if !album && details.privacy == 10 {
                             ui.small("私密歌单");
@@ -2110,6 +2134,14 @@ impl App {
                         }
                     });
                 });
+                if let Some(artist) = artist_to_open {
+                    self.go(ctx, Page::Artist(artist));
+                    return;
+                }
+                if let Some(creator) = creator_to_open {
+                    self.go(ctx, Page::Profile(creator, Section::Activity));
+                    return;
+                }
                 ui.add_space(16.);
                 self.songs(ui, ctx);
             }
@@ -3809,6 +3841,8 @@ mod tests {
             Page::LikedSongs,
             Page::Cloud,
             Page::Mine,
+            Page::Albums,
+            Page::FollowedArtists,
             Page::Settings,
             Page::Queue,
             Page::People,
