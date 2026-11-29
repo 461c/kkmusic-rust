@@ -729,6 +729,33 @@ impl App {
             Ok(Payload::Scrobbled)
         });
     }
+    fn upload_dropped_files(&mut self, ctx: &Context) {
+        if self.page() != Page::Cloud
+            || self.change_busy
+            || self.prefs.offline
+            || self.session.is_empty()
+        {
+            return;
+        }
+        let files = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect::<Vec<_>>()
+        });
+        if files.is_empty() {
+            return;
+        }
+        self.status = format!("正在上传 {} 个文件到云盘…", files.len());
+        self.change(ctx, move |api| {
+            for path in files {
+                api.cloud_upload(&path)?;
+            }
+            Ok(Payload::Changed(None))
+        });
+    }
     fn source_for_page(&self) -> u64 {
         match self.page() {
             Page::Playlist(p) | Page::Album(p) => p.id,
@@ -1521,6 +1548,7 @@ impl App {
             Page::Cloud => {
                 ui.heading(RichText::new("云盘").size(36.).strong());
                 ui.add_space(18.);
+                ui.label("将本地音频文件拖放到窗口中上传（单个文件最大 512 MiB）。");
                 self.songs(ui, ctx);
             }
             Page::Albums => {
@@ -2918,6 +2946,7 @@ impl eframe::App for App {
         }
         self.events(ctx);
         self.poll_manual();
+        self.upload_dropped_files(ctx);
         #[cfg(windows)]
         if let Some(d) = &mut self.desktop {
             let song = self.queue.get(self.index);

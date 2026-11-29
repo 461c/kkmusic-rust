@@ -14,6 +14,7 @@ pub struct Api {
     runtime: Arc<tokio::runtime::Runtime>,
     http: Client,
     media: Client,
+    upload: Client,
     base: String,
     session: Arc<String>,
 }
@@ -55,6 +56,11 @@ impl Api {
             ),
             http: client()?,
             media: client()?,
+            upload: Client::builder()
+                .timeout(Duration::from_secs(240))
+                .user_agent("Mozilla/5.0")
+                .build()
+                .map_err(|e| e.to_string())?,
             base: base.into(),
             session: Arc::new(session),
         })
@@ -127,6 +133,10 @@ impl Api {
                     "/user/cloud" => c.user_cloud(&q).await,
                     "/user/cloud/del" => c.user_cloud_del(&q).await,
                     "/user/cloud/detail" => c.user_cloud_detail(&q).await,
+                    "/cloud/check" => c.cloud_upload_token_check(&q).await,
+                    "/cloud/token" => c.cloud_upload_token_alloc(&q).await,
+                    "/cloud/info" => c.cloud_upload_info(&q).await,
+                    "/cloud/publish" => c.cloud_publish(&q).await,
                     "/song/download/url" => c.song_download_url(&q).await,
                     "/song/url" => c.song_url(&q).await,
                     "backup/check" => c.cloud_upload_check(&q).await,
@@ -420,6 +430,183 @@ impl Api {
     }
     pub fn cloud_delete(&self, id: u64) -> Result<()> {
         self.get("/user/cloud/del", "", &[("id", id.to_string())])?;
+        Ok(())
+    }
+    pub fn cloud_upload(&self, path: &std::path::Path) -> Result<()> {
+        const MAX_BYTES: u64 = 512 * 1024 * 1024;
+        let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err("请选择非空音频文件".into());
+        }
+        if metadata.len() > MAX_BYTES {
+            return Err("文件超过 512 MiB，无法上传到云盘".into());
+        }
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("audio.mp3")
+            .to_owned();
+        let extension = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or("mp3")
+            .to_ascii_lowercase();
+        let filename_title = path
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or("audio")
+            .to_owned();
+        let (artist, title) = filename_title
+            .split_once(" - ")
+            .map(|(artist, title)| (artist.to_owned(), title.to_owned()))
+            .unwrap_or_else(|| ("未知艺术家".into(), filename_title));
+        let digest = format!("{:x}", Md5::digest(&bytes));
+        let content_type = match extension.as_str() {
+            "flac" => "audio/flac",
+            "m4a" | "mp4" => "audio/mp4",
+            "wav" => "audio/wav",
+            "aac" => "audio/aac",
+            "ogg" | "opus" => "audio/ogg",
+            _ => "audio/mpeg",
+        };
+
+        if self.configured() {
+            let part = reqwest::blocking::multipart::Part::bytes(bytes)
+                .file_name(filename)
+                .mime_str(content_type)
+                .map_err(|e| e.to_string())?;
+            let form = reqwest::blocking::multipart::Form::new().part("songFile", part);
+            let mut request = self
+                .upload
+                .post(format!("{}/cloud", self.base))
+                .query(&[("timestamp", stamp())])
+                .multipart(form);
+            if !self.session.is_empty() {
+                request = request.header("Cookie", self.session.as_str());
+            }
+            let response = request
+                .send()
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| format!("云盘上传失败：{}", e.without_url()))?;
+            let value: Value = response
+                .json()
+                .map_err(|_| "云盘服务返回的数据格式错误".to_owned())?;
+            if value["code"].as_i64().is_some_and(|code| code != 200) {
+                return Err(value["msg"]
+                    .as_str()
+                    .or(value["message"].as_str())
+                    .unwrap_or("云盘上传失败")
+                    .to_owned());
+            }
+            return Ok(());
+        }
+
+        let size = bytes.len() as u64;
+        let check = self.get(
+            "/cloud/check",
+            "",
+            &[
+                ("bitrate", "999000".into()),
+                ("fileSize", size.to_string()),
+                ("md5", digest.clone()),
+                ("filename", filename.clone()),
+            ],
+        )?;
+        let song_id = check["songId"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| check["songId"].as_u64().map(|id| id.to_string()))
+            .ok_or("云盘接口没有返回曲目编号")?;
+        let token = self.get(
+            "/cloud/token",
+            "",
+            &[("filename", filename.clone()), ("md5", digest.clone())],
+        )?;
+        let upload_token = token["result"]["token"]
+            .as_str()
+            .ok_or("云盘接口没有返回上传凭据")?;
+        let object_key = token["result"]["objectKey"]
+            .as_str()
+            .ok_or("云盘接口没有返回文件地址")?;
+        let resource_id = token["result"]["resourceId"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| token["result"]["resourceId"].as_u64().map(|id| id.to_string()))
+            .ok_or("云盘接口没有返回文件编号")?;
+
+        const BUCKET: &str = "jd-musicrep-privatecloud-audio-public";
+        let lbs: Value = self
+            .upload
+            .get(format!(
+                "https://wanproxy.127.net/lbs?version=1.0&bucketname={BUCKET}"
+            ))
+            .send()
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("无法连接云盘上传节点：{}", e.without_url()))?
+            .json()
+            .map_err(|_| "云盘上传节点返回的数据格式错误".to_owned())?;
+        let endpoint = lbs["upload"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(|raw| cloud_backup::allowed_url(raw, &["127.net", "126.net", "netease.com"]).ok())
+            .ok_or("云盘上传节点暂不可用")?;
+        if check["needUpload"].as_bool().unwrap_or(true) {
+            let mut upload_url = endpoint;
+            upload_url
+                .path_segments_mut()
+                .map_err(|_| "云盘上传地址无效")?
+                .pop_if_empty()
+                .push(BUCKET)
+                .push(object_key);
+            upload_url
+                .query_pairs_mut()
+                .append_pair("offset", "0")
+                .append_pair("complete", "true")
+                .append_pair("version", "1.0");
+            let response = self
+                .upload
+                .post(upload_url)
+                .header("x-nos-token", upload_token)
+                .header("Content-MD5", &digest)
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .body(bytes)
+                .send()
+                .map_err(|e| format!("上传音频数据失败：{}", e.without_url()))?;
+            if !response.status().is_success() {
+                return Err(format!("上传音频数据失败：HTTP {}", response.status()));
+            }
+        }
+
+        let info = self.get(
+            "/cloud/info",
+            "",
+            &[
+                ("md5", digest),
+                ("songId", song_id),
+                ("filename", filename),
+                ("song", title),
+                ("album", "未知专辑".into()),
+                ("artist", artist),
+                ("bitrate", "999000".into()),
+                ("resourceId", resource_id),
+            ],
+        )?;
+        let published_id = info["songId"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| info["songId"].as_u64().map(|id| id.to_string()))
+            .ok_or("云盘接口没有返回已发布曲目编号")?;
+        self.get(
+            "/cloud/publish",
+            "",
+            &[("songId", published_id)],
+        )?;
         Ok(())
     }
     pub fn fm_trash(&self, id: u64) -> Result<()> {
@@ -1060,6 +1247,65 @@ mod tests {
             ]),
             "0f06ca04c73bdcd435e71b119c7d3d47"
         );
+    }
+    #[test]
+    fn custom_cloud_upload_sends_multipart_file_and_cookie() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut buffer = [0; 8192];
+                let n = socket.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..n]);
+                if let Some(header_end) = request.windows(4).position(|v| v == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap();
+                    if request.len() >= header_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let header_end = request.windows(4).position(|v| v == b"\r\n\r\n").unwrap();
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let body = &request[header_end + 4..];
+            assert!(headers.starts_with("POST /cloud?timestamp="));
+            assert!(headers.to_ascii_lowercase().contains("content-type: multipart/form-data"));
+            assert!(headers.to_ascii_lowercase().contains("cookie: music_u=fixture"));
+            assert!(body
+                .windows(b"name=\"songFile\"".len())
+                .any(|v| v == b"name=\"songFile\""));
+            assert!(body
+                .windows(b"filename=\"fixture.mp3\"".len())
+                .any(|v| v == b"filename=\"fixture.mp3\""));
+            assert!(body
+                .windows(b"audio-fixture".len())
+                .any(|v| v == b"audio-fixture"));
+            let response = r#"{"code":200}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            )
+            .unwrap();
+        });
+        let mut file = tempfile::NamedTempFile::with_suffix(".mp3").unwrap();
+        file.write_all(b"audio-fixture").unwrap();
+        let api = Api::new(&format!("http://{addr}"), "MUSIC_U=fixture".into()).unwrap();
+        api.cloud_upload(file.path()).unwrap();
+        server.join().unwrap();
     }
 }
 

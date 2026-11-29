@@ -15,7 +15,7 @@ fn transport() -> Result<Client> {
         .build()
         .map_err(|e| e.to_string())
 }
-fn allowed_url(raw: &str, domains: &[&str]) -> Result<Url> {
+pub(super) fn allowed_url(raw: &str, domains: &[&str]) -> Result<Url> {
     let mut u = Url::parse(raw).map_err(|_| "云盘地址无效")?;
     let host = u.host_str().unwrap_or_default();
     if !matches!(u.scheme(), "http" | "https")
