@@ -92,9 +92,84 @@ impl Default for Preferences {
         }
     }
 }
+impl Preferences {
+    fn portable(&self) -> serde_json::Value {
+        use serde_json::json;
+        json!({"appearance":match self.theme.as_str(){"深色"=>"dark","浅色"=>"light",_=>"auto"},
+            "musicQuality":match self.quality.as_str(){"standard"=>json!(128000),"higher"=>json!(192000),"lossless"=>json!("flac"),"hires"=>json!(999000),_=>json!(320000)},
+            "lyricFontSize":self.lyric_size.round() as u32,"showLyricsTranslation":self.lyric_mode!=0,"floatingPlayer":self.floating,
+            "outputDevice":if self.device.is_empty(){"default"}else{&self.device},"automaticallyCacheSongs":self.cache,
+            "archiveMode":self.offline,"cacheLimit":if self.cache_mb==0{json!(false)}else{json!(self.cache_mb)},
+            "closeAppOption":match self.close_action.as_str(){"退出"=>"exit","收起到托盘"=>"minimizeToTray",_=>"ask"}})
+    }
+    fn import_portable(&mut self, v: &serde_json::Value) {
+        if let Some(theme) = v["appearance"].as_str().and_then(|s| match s {
+            "dark" => Some("深色"),
+            "light" => Some("浅色"),
+            "auto" => Some("自动"),
+            _ => None,
+        }) {
+            self.theme = theme.into();
+        }
+        let q = &v["musicQuality"];
+        let quality = match q
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| q.to_string())
+            .as_str()
+        {
+            "128000" => Some("standard"),
+            "192000" => Some("higher"),
+            "320000" => Some("exhigh"),
+            "flac" => Some("lossless"),
+            "999000" => Some("hires"),
+            _ => None,
+        };
+        if let Some(q) = quality {
+            self.quality = q.into();
+        }
+        if let Some(v) = v["lyricFontSize"].as_f64() {
+            self.lyric_size = (v as f32).clamp(18., 52.);
+        }
+        if let Some(v) = v["showLyricsTranslation"].as_bool() {
+            self.lyric_mode = u8::from(v);
+        }
+        if let Some(v) = v["floatingPlayer"].as_bool() {
+            self.floating = v;
+        }
+        if let Some(v) = v["outputDevice"].as_str() {
+            self.device = if v == "default" {
+                String::new()
+            } else {
+                v.chars().take(256).collect()
+            };
+        }
+        if let Some(v) = v["automaticallyCacheSongs"].as_bool() {
+            self.cache = v;
+        }
+        if let Some(v) = v["archiveMode"].as_bool() {
+            self.offline = v;
+        }
+        if v["cacheLimit"] == false {
+            self.cache_mb = 0;
+        } else if let Some(mb) = v["cacheLimit"].as_u64() {
+            self.cache_mb = mb.min(1024 * 1024);
+        }
+        if let Some(v) = v["closeAppOption"].as_str().and_then(|s| match s {
+            "exit" => Some("退出"),
+            "minimizeToTray" => Some("收起到托盘"),
+            "ask" => Some("询问"),
+            _ => None,
+        }) {
+            self.close_action = v.into();
+        }
+    }
+}
 enum Payload {
     Page(Content),
     Video(String),
+    Imported(crate::backup::Snapshot),
+    Exported(String),
     Audio(std::sync::Arc<[u8]>),
     Lyrics(LyricText),
     Qr(String, String),
@@ -622,6 +697,54 @@ impl App {
                         let _ = url;
                         self.status = "MV 播放需要 Windows".into();
                     }
+                }
+                Ok(Payload::Exported(msg)) => self.status = msg,
+                Ok(Payload::Imported(s)) => {
+                    let old_device = self.prefs.device.clone();
+                    self.prefs.import_portable(&s.settings);
+                    if old_device != self.prefs.device {
+                        if let Some(o) = self.output.as_mut() {
+                            if o.switch_device(&self.prefs.device, self.prefs.volume)
+                                .is_err()
+                            {
+                                self.prefs.device = old_device;
+                            }
+                        }
+                    }
+                    if let Some(people) = s.people {
+                        self.saved_people.insert(
+                            self.scope,
+                            people
+                                .into_iter()
+                                .filter_map(|p| {
+                                    Some(Person {
+                                        id: p.id.parse().ok()?,
+                                        name: p.name,
+                                        alias: p.alias,
+                                        ..Default::default()
+                                    })
+                                })
+                                .collect(),
+                        );
+                    }
+                    if let Some(t) = self
+                        .queue
+                        .get(self.index)
+                        .and_then(|s| self.lyric_cache.get(&(self.scope, s.id)))
+                    {
+                        self.lyrics = t.lines(self.prefs.lyric_mode);
+                    }
+                    if self.prefs.offline {
+                        self.audio_id += 1;
+                        self.pending_audio = false;
+                        self.login_id += 1;
+                        self.poll = None;
+                        self.qr = None;
+                        player::cancel_writes();
+                        ctx.forget_all_images();
+                    }
+                    self.load(ctx, false, false);
+                    self.status = "已恢复云盘设置".into();
                 }
                 Ok(Payload::Changed(fav)) => {
                     if let (Some((id, like)), Some(ids)) = (fav, &mut self.favorite_ids) {
@@ -1316,7 +1439,14 @@ impl App {
                     ui.close_menu();
                 }
                 for p in self.saved_people.get(&self.scope).into_iter().flatten() {
-                    if ui.button(&p.name).clicked() {
+                    if ui
+                        .button(if p.alias.is_empty() {
+                            &p.name
+                        } else {
+                            &p.alias
+                        })
+                        .clicked()
+                    {
                         go = Some(Page::Profile(p.id, Section::Activity));
                         ui.close_menu();
                     }
@@ -1444,11 +1574,8 @@ impl App {
                             let alias = self.alias.trim();
                             list.push(Person {
                                 id,
-                                name: if alias.is_empty() {
-                                    id.to_string()
-                                } else {
-                                    alias.into()
-                                },
+                                name: id.to_string(),
+                                alias: alias.into(),
                                 ..Default::default()
                             });
                             self.identity_id.clear();
@@ -1467,7 +1594,7 @@ impl App {
             ui.push_id(p.id, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(p.id.to_string());
-                    ui.text_edit_singleline(&mut p.name);
+                    ui.add(TextEdit::singleline(&mut p.alias).hint_text(&p.name));
                     if ui.button("查看").clicked() {
                         open = Some(p.id);
                     }
@@ -1801,6 +1928,41 @@ impl App {
                             );
                         }
                     });
+                ui.label("设置云同步");
+                ui.add_enabled_ui(
+                    !self.session.is_empty()
+                        && !self.change_busy
+                        && !self.prefs.offline
+                        && self.manual.is_none(),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("导出设置到云盘").clicked() {
+                                let people = self
+                                    .saved_people
+                                    .get(&self.scope)
+                                    .into_iter()
+                                    .flatten()
+                                    .take(500)
+                                    .map(|p| crate::backup::Identity {
+                                        id: p.id.to_string(),
+                                        alias: p.alias.chars().take(100).collect(),
+                                        name: p.name.chars().take(100).collect(),
+                                    })
+                                    .collect();
+                                let snapshot =
+                                    crate::backup::snapshot(self.prefs.portable(), people);
+                                self.status = "正在导出并校验设置…".into();
+                                self.change(ctx, move |a| {
+                                    a.export_settings(snapshot).map(Payload::Exported)
+                                });
+                            }
+                            if ui.button("从云盘导入设置").clicked() {
+                                self.status = "正在读取设置备份…".into();
+                                self.change(ctx, |a| a.import_settings().map(Payload::Imported));
+                            }
+                        });
+                    },
+                );
                 ui.label("自定义网易云音乐 API（留空使用内置服务）");
                 ui.horizontal(|ui| {
                     ui.add_sized(

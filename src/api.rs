@@ -107,6 +107,14 @@ impl Api {
                     "/login/qr/create" => c.login_qr_create(&q).await,
                     "/login/qr/check" => c.login_qr_check(&q).await,
                     "/login/status" => c.login_status(&q).await,
+                    "/user/cloud" => c.user_cloud(&q).await,
+                    "/user/cloud/del" => c.user_cloud_del(&q).await,
+                    "/song/download/url" => c.song_download_url(&q).await,
+                    "/song/url" => c.song_url(&q).await,
+                    "backup/check" => c.cloud_upload_check(&q).await,
+                    "backup/token" => c.cloud_upload_token_alloc(&q).await,
+                    "backup/info" => c.cloud_upload_info(&q).await,
+                    "backup/publish" => c.cloud_publish(&q).await,
                     "/user/playlist" => c.user_playlist(&q).await,
                     "/user/detail" => c.user_detail(&q).await,
                     "/user/event" => c.user_event(&q).await,
@@ -541,3 +549,6 @@ mod tests {
         );
     }
 }
+
+#[path = "cloud_backup.rs"]
+mod cloud_backup;

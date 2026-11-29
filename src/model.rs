@@ -183,6 +183,8 @@ mod tests {
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Person {
+    #[serde(default)]
+    pub alias: String,
     pub id: u64,
     pub name: String,
     pub avatar: String,
@@ -191,6 +193,7 @@ pub struct Person {
 impl Person {
     pub fn parse(v: &Value) -> Option<Self> {
         Some(Self {
+            alias: String::new(),
             id: v["userId"].as_u64()?,
             name: v["nickname"].as_str()?.to_owned(),
             avatar: v["avatarUrl"].as_str().unwrap_or_default().into(),

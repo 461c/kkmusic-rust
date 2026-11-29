@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod api;
 mod artwork;
+mod backup;
 #[cfg(windows)]
 mod desktop;
 mod manual_cache;
