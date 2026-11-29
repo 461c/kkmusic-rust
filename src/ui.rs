@@ -2147,7 +2147,7 @@ impl App {
                                     );
                                     ui.small(&title.artist);
                                     if !self.pending_audio && !self.status.is_empty() {
-                                        ui.small(RichText::new(&self.status).color(Color32::from_rgb(220, 112, 96)).truncate());
+                                        ui.add(Label::new(RichText::new(&self.status).size(11.).color(Color32::from_rgb(220, 112, 96))).truncate());
                                     }
                                 },
                             );

@@ -430,7 +430,8 @@ impl Api {
             if data.len() as u64 > MAX {
                 return Err("音频超过单曲大小限制".into());
             }
-            if data.len() > 32 && !data.starts_with(b"<!DOCTYPE") && !data.starts_with(b"<html") {
+            let decodable = rodio::Decoder::new(std::io::Cursor::new(data.clone())).is_ok();
+            if decodable {
                 return Ok(data);
             }
             failures.push(*level);
