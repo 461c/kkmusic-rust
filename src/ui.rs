@@ -2027,7 +2027,18 @@ impl App {
                                 }
                             },
                         );
-                        ui.small(format!("{release} · {}", time(duration)));
+                        if self.content.more {
+                            ui.small(release);
+                        } else {
+                            ui.small(format!("{release} · {}", time(duration)));
+                        }
+                        if !details.tags.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                for tag in &details.tags {
+                                    ui.small(format!("#{tag}"));
+                                }
+                            });
+                        }
                         if !album && self.prefs.show_play_counts && details.play_count > 0 {
                             ui.small(format!("{} 次播放", compact_count(details.play_count)));
                         }
