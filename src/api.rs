@@ -79,9 +79,20 @@ impl Api {
             .send()
             .and_then(|r| r.error_for_status())
             .map_err(|e| format!("连接失败：{}", e.without_url()))?;
-        let v: Value = response
+        let cookies = response
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|v| v.split(';').next())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut v: Value = response
             .json()
             .map_err(|_| "服务返回的数据格式错误".to_owned())?;
+        if v["cookie"].as_str().is_none() && !cookies.is_empty() {
+            v["cookie"] = cookies.into();
+        }
         if let Some(code) = v["code"].as_i64() {
             if code != 200 && !(800..=803).contains(&code) {
                 return Err(format!(
@@ -106,6 +117,8 @@ impl Api {
                     "/login/qr/key" => c.login_qr_key(&q).await,
                     "/login/qr/create" => c.login_qr_create(&q).await,
                     "/login/qr/check" => c.login_qr_check(&q).await,
+                    "/login/cellphone" => c.login_cellphone(&q).await,
+                    "/login" => c.login(&q).await,
                     "/login/status" => c.login_status(&q).await,
                     "/user/cloud" => c.user_cloud(&q).await,
                     "/user/cloud/del" => c.user_cloud_del(&q).await,
@@ -151,7 +164,7 @@ impl Api {
             }
             match route {
                 "/login/qr/key" | "/login/status" => Ok(serde_json::json!({"data":v})),
-                "/login/qr/check" => {
+                "/login/qr/check" | "/login/cellphone" | "/login" => {
                     v["cookie"] = r
                         .cookie
                         .iter()
@@ -568,6 +581,32 @@ impl Api {
             v["cookie"].as_str().unwrap_or_default().into(),
         ))
     }
+    pub fn password_login(
+        &self,
+        identifier: &str,
+        password: &str,
+        phone: bool,
+        country_code: &str,
+    ) -> Result<(i64, String)> {
+        let route = if phone { "/login/cellphone" } else { "/login" };
+        let params = if phone {
+            vec![
+                ("phone", identifier.to_owned()),
+                ("countrycode", country_code.to_owned()),
+                ("password", password.to_owned()),
+            ]
+        } else {
+            vec![
+                ("email", identifier.to_owned()),
+                ("password", password.to_owned()),
+            ]
+        };
+        let response = self.get(route, "", &params)?;
+        Ok((
+            response["code"].as_i64().unwrap_or(0),
+            response["cookie"].as_str().unwrap_or_default().to_owned(),
+        ))
+    }
     pub fn favorite_ids(&self, uid: u64) -> Result<Vec<u64>> {
         let v = self.get("/likelist", "", &[("uid", uid.to_string())])?;
         Ok(v["ids"]
@@ -852,6 +891,34 @@ mod tests {
         assert_eq!(tracks[0].title, "Cloud track");
         assert_eq!(tracks[0].cover, "https://img.example/cover.jpg");
         assert!(!more);
+        server.join().unwrap();
+    }
+    #[test]
+    fn email_login_returns_cookie_for_secure_persistence() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let n = socket.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..n]);
+            assert!(request.starts_with("GET /login?"));
+            assert!(request.contains("email=user%40example.com"));
+            let body = r#"{"code":200}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nSet-Cookie: MUSIC_U=fixture; Path=/; HttpOnly\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        let api = Api::new(&format!("http://{addr}"), String::new()).unwrap();
+        let (code, cookie) = api
+            .password_login("user@example.com", "fixture", false, "86")
+            .unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(cookie, "MUSIC_U=fixture");
         server.join().unwrap();
     }
 }

@@ -259,6 +259,10 @@ pub struct App {
     saved_people: HashMap<u64, Vec<Person>>,
     identity_id: String,
     alias: String,
+    login_identity: String,
+    login_password: String,
+    login_phone: bool,
+    login_country_code: String,
     mine_tab: usize,
     editing_playlist: String,
     library_query: String,
@@ -402,6 +406,10 @@ impl App {
                 .unwrap_or_default(),
             identity_id: String::new(),
             alias: String::new(),
+            login_identity: String::new(),
+            login_password: String::new(),
+            login_phone: false,
+            login_country_code: "86".into(),
             mine_tab: 0,
             editing_playlist: String::new(),
             library_query: String::new(),
@@ -944,7 +952,10 @@ impl App {
                     }
                     Err(e) => self.status = e.to_string(),
                 },
-                Ok(Payload::Login(803, cookie)) if !cookie.is_empty() => {
+                Ok(Payload::Login(code, cookie))
+                    if matches!(code, 200 | 803) && !cookie.is_empty() =>
+                {
+                    self.login_password.clear();
                     self.switch_account(ctx, self.prefs.base.clone(), cookie);
                     self.go(ctx, Page::Mine);
                 }
@@ -2175,6 +2186,59 @@ impl App {
                     }
                 });
                 if self.session.is_empty() {
+                    ui.add_space(12.);
+                    ui.label("网易云音乐账号登录");
+                    ui.horizontal(|ui| {
+                        ComboBox::from_label("登录方式")
+                            .selected_text(if self.login_phone { "手机号" } else { "邮箱" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.login_phone, false, "邮箱");
+                                ui.selectable_value(&mut self.login_phone, true, "手机号");
+                            });
+                        if self.login_phone {
+                            ui.add_sized(
+                                [64., 30.],
+                                TextEdit::singleline(&mut self.login_country_code)
+                                    .hint_text("国家码"),
+                            );
+                        }
+                        ui.add_sized(
+                            [250., 30.],
+                            TextEdit::singleline(&mut self.login_identity).hint_text(
+                                if self.login_phone { "手机号" } else { "邮箱" },
+                            ),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [250., 30.],
+                            TextEdit::singleline(&mut self.login_password)
+                                .password(true)
+                                .hint_text("密码"),
+                        );
+                        if ui
+                            .add_enabled(
+                                !self.prefs.offline
+                                    && !self.login_identity.trim().is_empty()
+                                    && !self.login_password.is_empty(),
+                                Button::new("登录"),
+                            )
+                            .clicked()
+                        {
+                            let identity = self.login_identity.trim().to_owned();
+                            let password = self.login_password.clone();
+                            let phone = self.login_phone;
+                            let country = self.login_country_code.trim().to_owned();
+                            self.login_id += 1;
+                            self.poll = None;
+                            self.qr = None;
+                            self.status = "正在登录…".into();
+                            self.task(ctx, Job::Login, self.login_id, move |api| {
+                                api.password_login(&identity, &password, phone, &country)
+                                    .map(|(code, cookie)| Payload::Login(code, cookie))
+                            });
+                        }
+                    });
                     if ui
                         .add_enabled(!self.prefs.offline, Button::new("获取登录二维码"))
                         .clicked()
