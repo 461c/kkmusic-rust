@@ -1221,7 +1221,7 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     for label in self.prefs.categories.clone() {
-                        if ui.selectable_label(!self.edit_categories && cat == label, &label).clicked() {
+                        if ui.selectable_label(!self.edit_categories && cat == &label, &label).clicked() {
                             self.edit_categories = false;
                             self.go(ctx, Page::Explore(label));
                         }
