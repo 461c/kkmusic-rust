@@ -2,6 +2,7 @@
 mod api;
 mod artwork;
 mod backup;
+mod categories;
 #[cfg(windows)]
 mod desktop;
 mod manual_cache;

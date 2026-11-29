@@ -71,6 +71,7 @@ struct Preferences {
     offline: bool,
     repeat: u8,
     shuffle: bool,
+    categories: Vec<String>,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -89,6 +90,7 @@ impl Default for Preferences {
             offline: false,
             repeat: 0,
             shuffle: false,
+            categories: crate::categories::defaults(),
         }
     }
 }
@@ -96,6 +98,7 @@ impl Preferences {
     fn portable(&self) -> serde_json::Value {
         use serde_json::json;
         json!({"appearance":match self.theme.as_str(){"深色"=>"dark","浅色"=>"light",_=>"auto"},
+            "enabledPlaylistCategories": self.categories,
             "musicQuality":match self.quality.as_str(){"standard"=>json!(128000),"higher"=>json!(192000),"lossless"=>json!("flac"),"hires"=>json!(999000),_=>json!(320000)},
             "lyricFontSize":self.lyric_size.round() as u32,"showLyricsTranslation":self.lyric_mode!=0,"floatingPlayer":self.floating,
             "outputDevice":if self.device.is_empty(){"default"}else{&self.device},"automaticallyCacheSongs":self.cache,
@@ -103,6 +106,16 @@ impl Preferences {
             "closeAppOption":match self.close_action.as_str(){"退出"=>"exit","收起到托盘"=>"minimizeToTray",_=>"ask"}})
     }
     fn import_portable(&mut self, v: &serde_json::Value) {
+        if let Some(values) = v["enabledPlaylistCategories"].as_array() {
+            let mut categories = Vec::new();
+            for value in values.iter().filter_map(|v| v.as_str()) {
+                if crate::categories::GROUPS.iter().any(|(_, names)| names.contains(&value))
+                    && !categories.iter().any(|s| s == value) {
+                    categories.push(value.to_owned());
+                }
+            }
+            self.categories = categories;
+        }
         if let Some(theme) = v["appearance"].as_str().and_then(|s| match s {
             "dark" => Some("深色"),
             "light" => Some("浅色"),
@@ -233,6 +246,7 @@ pub struct App {
     #[cfg(windows)]
     hidden: bool,
     focus_search: bool,
+    edit_categories: bool,
     saved_people: HashMap<u64, Vec<Person>>,
     identity_id: String,
     alias: String,
@@ -370,6 +384,7 @@ impl App {
             #[cfg(windows)]
             hidden: false,
             focus_search: false,
+            edit_categories: false,
             saved_people: cc
                 .storage
                 .and_then(|s| eframe::get_value(s, "people"))
@@ -1205,24 +1220,36 @@ impl App {
                     ui.add_space(18.);
                 }
                 ui.horizontal_wrapped(|ui| {
-                    for label in [
-                        "全部",
-                        "推荐歌单",
-                        "精品歌单",
-                        "官方",
-                        "排行榜",
-                        "欧美",
-                        "流行",
-                        "摇滚",
-                        "说唱",
-                        "电子",
-                        "ACG",
-                    ] {
-                        if ui.selectable_label(cat == label, label).clicked() {
-                            self.go(ctx, Page::Explore(label.into()));
+                    for label in self.prefs.categories.clone() {
+                        if ui.selectable_label(!self.edit_categories && cat == label, &label).clicked() {
+                            self.edit_categories = false;
+                            self.go(ctx, Page::Explore(label));
                         }
                     }
+                    if ui.selectable_label(self.edit_categories, "···").on_hover_text("编辑歌单分类").clicked() {
+                        self.edit_categories = !self.edit_categories;
+                    }
                 });
+                if self.edit_categories {
+                    ui.group(|ui| {
+                        for &(group, names) in crate::categories::GROUPS {
+                            if group == "static" { continue; }
+                            ui.label(RichText::new(group).strong());
+                            ui.horizontal_wrapped(|ui| {
+                                for &name in names {
+                                    let enabled = self.prefs.categories.iter().any(|s| s == name);
+                                    if ui.selectable_label(enabled, name).clicked() {
+                                        if enabled {
+                                            self.prefs.categories.retain(|s| s != name);
+                                        } else {
+                                            self.prefs.categories.push(name.to_owned());
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
                 ui.add_space(18.);
                 self.covers(ui, ctx);
             }
