@@ -232,6 +232,7 @@ enum Payload {
     PlaySongs(u64, Vec<Song>),
     CollectionSubscription(u64, bool, bool),
     ArtistSubscription(u64, bool),
+    TrackRemoved(u64, u64),
     Changed(Option<(u64, bool)>),
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -1006,6 +1007,24 @@ impl App {
                     self.load(ctx, false, true);
                     self.status = if subscribed { "已关注歌手" } else { "已取消关注" }.into();
                 }
+                Ok(Payload::TrackRemoved(playlist, song)) => {
+                    if matches!(self.page(), Page::Playlist(p) if p.id == playlist) {
+                        self.content.songs.retain(|item| item.id != song);
+                        self.content.ids.retain(|id| *id != song);
+                        self.content.offset = self.content.offset.min(self.content.ids.len());
+                        self.content.more = self.content.offset < self.content.ids.len();
+                        let key = self.key();
+                        if let Some(cached) = self.cache.get_mut(&key) {
+                            cached.songs.retain(|item| item.id != song);
+                            cached.ids.retain(|id| *id != song);
+                            cached.offset = cached.offset.min(cached.ids.len());
+                            cached.more = cached.offset < cached.ids.len();
+                        }
+                    }
+                    self.fresh.clear();
+                    self.load(ctx, false, true);
+                    self.status = "已从歌单移除".into();
+                }
                 Ok(Payload::Imported(s)) => {
                     let old_device = self.prefs.device.clone();
                     self.prefs.import_portable(&s.settings);
@@ -1416,6 +1435,7 @@ impl App {
         let mut cloud_delete = None;
         let mut fav = None;
         let mut add = None;
+        let mut remove_playlist_track = None;
         let mine = self.cache.get(&format!(
             "{}:{}",
             self.scope,
@@ -1431,6 +1451,11 @@ impl App {
                 })
             })
             .unwrap_or_default();
+        let mine_id = mine.and_then(|content| content.person.as_ref().map(|person| person.id));
+        let editable_playlist = match self.page() {
+            Page::Playlist(collection) if Some(collection.owner) == mine_id => Some(collection.id),
+            _ => None,
+        };
         if !queue && !songs.is_empty() && ui.button("▶  播放全部").clicked() {
             play = Some(0);
         }
@@ -1510,6 +1535,12 @@ impl App {
                                     }
                                 }
                             });
+                            if let Some(playlist) = editable_playlist {
+                                if ui.button("从当前歌单移除").clicked() {
+                                    remove_playlist_track = Some((playlist, song.id));
+                                    ui.close_menu();
+                                }
+                            }
                         }
                         if !queue && ui.button("下一首播放").clicked() {
                             enqueue = Some((song.clone(), true));
@@ -1545,6 +1576,12 @@ impl App {
             self.change(ctx, move |api| {
                 api.add_track(p, id)?;
                 Ok(Payload::Changed(None))
+            });
+        }
+        if let Some((playlist, song)) = remove_playlist_track {
+            self.change(ctx, move |api| {
+                api.remove_track(playlist, song)?;
+                Ok(Payload::TrackRemoved(playlist, song))
             });
         }
         if let Some(id) = cloud_delete {

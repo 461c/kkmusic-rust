@@ -973,6 +973,18 @@ impl Api {
         )?;
         Ok(())
     }
+    pub fn remove_track(&self, playlist: u64, song: u64) -> Result<()> {
+        self.get(
+            "/playlist/tracks",
+            "",
+            &[
+                ("op", "del".into()),
+                ("pid", playlist.to_string()),
+                ("tracks", song.to_string()),
+            ],
+        )?;
+        Ok(())
+    }
     pub fn me(&self) -> Result<Person> {
         let v = self.get("/login/status", "", &[("timestamp", stamp())])?;
         Person::parse(&v["data"]["profile"]).ok_or("请先扫码登录".into())
@@ -1105,7 +1117,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for request_number in 0..3 {
+            for request_number in 0..4 {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut request = [0; 8192];
                 let n = socket.read(&mut request).unwrap();
@@ -1120,9 +1132,13 @@ mod tests {
                     assert!(request.starts_with("GET /playlist/subscribe?"));
                     assert!(request.contains("id=7") && request.contains("t=1"));
                     r#"{"code":200}"#
-                } else {
+                } else if request_number == 2 {
                     assert!(request.starts_with("GET /album/sub?"));
                     assert!(request.contains("id=2") && request.contains("t=1"));
+                    r#"{"code":200}"#
+                } else {
+                    assert!(request.starts_with("GET /playlist/tracks?"));
+                    assert!(request.contains("op=del") && request.contains("pid=7") && request.contains("tracks=42"));
                     r#"{"code":200}"#
                 };
                 write!(
@@ -1145,6 +1161,7 @@ mod tests {
         assert!(collection.subscribed);
         api.subscribe_playlist(7, true).unwrap();
         api.subscribe_album(2, true).unwrap();
+        api.remove_track(7, 42).unwrap();
         server.join().unwrap();
     }
     #[test]
@@ -1158,7 +1175,7 @@ mod tests {
                 let n = socket.read(&mut request).unwrap();
                 let request = String::from_utf8_lossy(&request[..n]);
                 let body = if request_number == 0 {
-                    assert!(request.starts_with("GET /artist/23?"));
+                    assert!(request.starts_with("GET /artists?") && request.contains("id=23"));
                     r#"{"code":200,"artist":{"id":23,"name":"歌手","picUrl":"https://example.test/a.jpg","briefDesc":"简介","followed":false},"hotSongs":[{"id":1,"name":"曲目","ar":[],"dt":1000}]}"#
                 } else {
                     assert!(request.starts_with("GET /artist/sub?"));
