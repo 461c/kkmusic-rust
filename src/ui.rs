@@ -294,6 +294,15 @@ impl App {
                 break;
             }
         }
+        fonts.font_data.insert(
+            "Barlow".into(),
+            FontData::from_owned(include_bytes!("../assets/Barlow-Regular.ttf").to_vec()).into(),
+        );
+        fonts
+            .families
+            .get_mut(&FontFamily::Proportional)
+            .unwrap()
+            .insert(0, "Barlow".into());
         ctx.set_fonts(fonts);
         let mut prefs: Preferences = cc
             .storage
