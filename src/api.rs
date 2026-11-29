@@ -374,9 +374,18 @@ impl Api {
                 failures.push(*level);
                 continue;
             };
+            let mut media_url = reqwest::Url::parse(&url).map_err(|_| "音源地址无效")?;
+            if !matches!(media_url.scheme(), "http" | "https") {
+                return Err("音源地址无效".into());
+            }
+            if media_url.scheme() == "http"
+                && !matches!(media_url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            {
+                media_url.set_scheme("https").map_err(|_| "音源地址无效")?;
+            }
             let response = match self
                 .media
-                .get(url.replacen("http://", "https://", 1))
+                .get(media_url)
                 .header("Referer", "https://music.163.com/")
                 .header("Accept", "audio/*,*/*;q=0.8")
                 .send()
@@ -607,30 +616,31 @@ mod tests {
                 let body = match request_number {
                     0 => {
                         assert!(request.starts_with("GET /song/url/v1?"));
-                        r#"{"code":200,"data":[{"url":null}]}"#.to_owned()
+                        br#"{"code":200,"data":[{"url":null}]}"#.to_vec()
                     }
                     1 => {
                         assert!(request.starts_with("GET /song/url?"));
                         assert!(request.contains("br=320000"));
-                        format!(r#"{{"code":200,"data":[{{"url":"http://{addr}/audio"}}]}}"#)
+                        format!(r#"{{"code":200,"data":[{{"url":"http://{addr}/audio"}}]}}"#).into_bytes()
                     }
                     _ => {
                         assert!(request.starts_with("GET /audio "));
-                        "audio bytes that are not HTML and exceed thirty two bytes".to_owned()
+                        include_bytes!("../assets/settings-silence.mp3").to_vec()
                     }
                 };
                 write!(
                     socket,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
                 )
                 .unwrap();
+                socket.write_all(&body).unwrap();
             }
         });
         let api = Api::new(&format!("http://{addr}"), String::new()).unwrap();
         let bytes = api.audio(42, "exhigh").unwrap();
-        assert_eq!(bytes, b"audio bytes that are not HTML and exceed thirty two bytes");
+        assert_eq!(bytes.as_ref(), include_bytes!("../assets/settings-silence.mp3"));
+        assert!(rodio::Decoder::new(std::io::Cursor::new(bytes)).is_ok());
         server.join().unwrap();
     }
     #[test]
