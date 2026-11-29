@@ -66,6 +66,7 @@ struct Preferences {
     quality: String,
     device: String,
     theme: String,
+    theme_color: String,
     lyric_size: f32,
     lyric_mode: u8,
     floating: bool,
@@ -86,6 +87,7 @@ impl Default for Preferences {
             quality: "exhigh".into(),
             device: String::new(),
             theme: "自动".into(),
+            theme_color: "default".into(),
             lyric_size: 28.,
             lyric_mode: 1,
             floating: true,
@@ -110,7 +112,8 @@ impl Preferences {
             "lyricFontSize":self.lyric_size.round() as u32,"showLyricsTranslation":self.lyric_mode!=0,"floatingPlayer":self.floating,
             "outputDevice":if self.device.is_empty(){"default"}else{&self.device},"automaticallyCacheSongs":self.cache,
             "archiveMode":self.offline,"cacheLimit":if self.cache_mb==0{json!(false)}else{json!(self.cache_mb)},
-            "closeAppOption":match self.close_action.as_str(){"退出"=>"exit","收起到托盘"=>"minimizeToTray",_=>"ask"}})
+            "closeAppOption":match self.close_action.as_str(){"退出"=>"exit","收起到托盘"=>"minimizeToTray",_=>"ask"},
+            "themeColor": &self.theme_color})
     }
     fn import_portable(&mut self, v: &serde_json::Value) {
         if let Some(values) = v["enabledPlaylistCategories"].as_array() {
@@ -130,6 +133,12 @@ impl Preferences {
             _ => None,
         }) {
             self.theme = theme.into();
+        }
+        if let Some(color) = v["themeColor"]
+            .as_str()
+            .filter(|color| theme_color_name(color).is_some())
+        {
+            self.theme_color = color.into();
         }
         let q = &v["musicQuality"];
         let quality = match q
@@ -745,7 +754,15 @@ impl App {
                 .filter_map(|file| file.path.clone())
                 .collect::<Vec<_>>()
         });
-        if files.is_empty() {
+        self.queue_cloud_uploads(ctx, files);
+    }
+    fn queue_cloud_uploads(&mut self, ctx: &Context, files: Vec<std::path::PathBuf>) {
+        if files.is_empty()
+            || self.page() != Page::Cloud
+            || self.change_busy
+            || self.prefs.offline
+            || self.session.is_empty()
+        {
             return;
         }
         self.status = format!("正在上传 {} 个文件到云盘…", files.len());
@@ -1548,6 +1565,18 @@ impl App {
             Page::Cloud => {
                 ui.heading(RichText::new("云盘").size(36.).strong());
                 ui.add_space(18.);
+                #[cfg(windows)]
+                ui.add_enabled_ui(
+                    !self.session.is_empty() && !self.prefs.offline && !self.change_busy,
+                    |ui| {
+                        if ui.button("上传歌曲").clicked() {
+                            match crate::desktop::select_audio_files() {
+                                Ok(files) => self.queue_cloud_uploads(ctx, files),
+                                Err(error) => self.status = error,
+                            }
+                        }
+                    },
+                );
                 ui.label("将本地音频文件拖放到窗口中上传（单个文件最大 512 MiB）。");
                 self.songs(ui, ctx);
             }
@@ -2217,6 +2246,18 @@ impl App {
                         ui.selectable_value(&mut self.prefs.theme, mode.into(), mode);
                     }
                 });
+                ComboBox::from_label("主题色")
+                    .selected_text(theme_color_name(&self.prefs.theme_color).unwrap_or("默认"))
+                    .show_ui(ui, |ui| {
+                        for (key, name) in [
+                            ("default", "默认"), ("sunset", "日落"), ("ocean", "海洋"),
+                            ("forest", "森林"), ("yellow", "黄色"), ("red", "红色"),
+                            ("purple", "紫色"), ("navy", "海军蓝"), ("sky", "天空蓝"),
+                            ("monochrome", "黑白"), ("orange", "橙色"),
+                        ] {
+                            ui.selectable_value(&mut self.prefs.theme_color, key.into(), name);
+                        }
+                    });
             }
             _ => {
                 #[cfg(windows)]
@@ -2651,7 +2692,7 @@ fn compact_count(count: u64) -> String {
 }
 fn icon_button(ui: &mut Ui, index: u8, title: &str, size: f32, selected: bool) -> Response {
     let tint = if selected {
-        Color32::from_rgb(51, 94, 234)
+        ui.visuals().hyperlink_color
     } else {
         ui.visuals().text_color()
     };
@@ -2662,6 +2703,48 @@ fn icon_button(ui: &mut Ui, index: u8, title: &str, size: f32, selected: bool) -
         .tint(tint);
     ui.add(ImageButton::new(image).frame(false))
         .on_hover_text(title)
+}
+fn theme_color_name(theme: &str) -> Option<&'static str> {
+    Some(match theme {
+        "default" => "默认",
+        "sunset" => "日落",
+        "ocean" => "海洋",
+        "forest" => "森林",
+        "yellow" => "黄色",
+        "red" => "红色",
+        "purple" => "紫色",
+        "navy" => "海军蓝",
+        "sky" => "天空蓝",
+        "monochrome" => "黑白",
+        "orange" => "橙色",
+        _ => return None,
+    })
+}
+fn theme_accent(theme: &str, dark: bool) -> Color32 {
+    let (r, g, b) = match (theme, dark) {
+        ("sunset", false) => (221, 36, 118),
+        ("sunset", true) => (255, 111, 165),
+        ("ocean", false) => (0, 114, 255),
+        ("ocean", true) => (90, 162, 255),
+        ("forest", false) => (86, 171, 47),
+        ("forest", true) => (124, 217, 87),
+        ("yellow", false) => (166, 106, 0),
+        ("yellow", true) => (255, 215, 94),
+        ("red", false) => (215, 45, 62),
+        ("red", true) => (255, 115, 129),
+        ("purple", false) => (129, 80, 207),
+        ("purple", true) => (192, 154, 255),
+        ("navy", false) => (24, 58, 131),
+        ("navy", true) => (145, 175, 244),
+        ("sky", false) => (0, 127, 168),
+        ("sky", true) => (108, 219, 255),
+        ("monochrome", false) => (37, 37, 37),
+        ("monochrome", true) => (237, 237, 237),
+        ("orange", false) => (196, 81, 11),
+        ("orange", true) => (255, 174, 112),
+        _ => (51, 94, 234),
+    };
+    Color32::from_rgb(r, g, b)
 }
 fn titlebar(ctx: &Context, title: &str) {
     let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -2929,7 +3012,7 @@ impl eframe::App for App {
             _ => ThemePreference::System,
         });
         ctx.style_mut(|style| {
-            let accent = Color32::from_rgb(51, 94, 234);
+            let accent = theme_accent(&self.prefs.theme_color, style.visuals.dark_mode);
             style.visuals.selection.bg_fill = accent.gamma_multiply(0.28);
             style.visuals.widgets.active.bg_fill = accent;
             style.visuals.widgets.hovered.bg_fill = accent.gamma_multiply(0.24);
@@ -3079,6 +3162,17 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn theme_palette_is_persisted_and_uses_light_or_dark_accents() {
+        let mut prefs = Preferences::default();
+        prefs.theme_color = "forest".into();
+        let portable = prefs.portable();
+        let mut restored = Preferences::default();
+        restored.import_portable(&portable);
+        assert_eq!(restored.theme_color, "forest");
+        assert_eq!(theme_accent("sunset", false), Color32::from_rgb(221, 36, 118));
+        assert_eq!(theme_accent("sunset", true), Color32::from_rgb(255, 111, 165));
+    }
     #[test]
     fn offline_routes_render_and_temporary_people_are_isolated() {
         let ctx = Context::default();

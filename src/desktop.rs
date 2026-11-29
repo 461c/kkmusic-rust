@@ -9,6 +9,47 @@ use tray_icon::{
     MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
+pub fn select_audio_files() -> Result<Vec<std::path::PathBuf>, String> {
+    use std::{mem::size_of, os::windows::ffi::OsStringExt, path::PathBuf};
+    use windows::{
+        core::{PCWSTR, PWSTR},
+        Win32::UI::Controls::Dialogs::{
+            GetOpenFileNameW, OPENFILENAMEW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
+            OFN_FILEMUSTEXIST,
+        },
+    };
+
+    let filter: Vec<u16> = "音频文件\0*.mp3;*.flac;*.m4a;*.mp4;*.wav;*.aac;*.ogg;*.opus\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut buffer = vec![0u16; 32_768];
+    let mut dialog = OPENFILENAMEW::default();
+    dialog.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    dialog.lpstrFilter = PCWSTR(filter.as_ptr());
+    dialog.lpstrFile = PWSTR(buffer.as_mut_ptr());
+    dialog.nMaxFile = buffer.len() as u32;
+    dialog.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT;
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        return Ok(Vec::new());
+    }
+    let parts = buffer
+        .split(|value| *value == 0)
+        .take_while(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path = |part: &[u16]| PathBuf::from(std::ffi::OsString::from_wide(part));
+    if parts.len() == 1 {
+        return Ok(vec![path(parts[0])]);
+    }
+    let directory = path(parts[0]);
+    Ok(parts[1..]
+        .iter()
+        .map(|name| directory.join(std::ffi::OsString::from_wide(name)))
+        .collect())
+}
+
 #[derive(Clone, Copy)]
 pub enum Action {
     Restore,
