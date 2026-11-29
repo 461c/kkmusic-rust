@@ -54,6 +54,7 @@ struct Content {
     events: Vec<Activity>,
     cursor: i64,
     covers: Vec<Collection>,
+    collection: Option<Collection>,
     songs: Vec<Song>,
     ids: Vec<u64>,
     offset: usize,
@@ -229,6 +230,7 @@ enum Payload {
     LastFm(String, String),
     Scrobbled,
     PlaySongs(u64, Vec<Song>),
+    CollectionSubscription(u64, bool, bool),
     Changed(Option<(u64, bool)>),
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -570,9 +572,10 @@ impl App {
                 }
                 Page::Playlist(p) => {
                     if !more {
-                        let (songs, ids) = api.playlist(p.id)?;
+                        let (songs, ids, collection) = api.playlist(p.id)?;
                         c.ids = ids;
                         c.songs = songs;
+                        c.collection = collection;
                         c.songs.truncate(50);
                         c.offset = c.ids.len().min(50);
                     } else {
@@ -937,6 +940,48 @@ impl App {
                         self.source_id = source;
                     }
                 }
+                Ok(Payload::CollectionSubscription(id, album, subscribed)) => {
+                    let mut saved_album = None;
+                    if let Some(page) = self.history.get_mut(self.at) {
+                        match page {
+                            Page::Album(p) if album && p.id == id => {
+                                p.subscribed = subscribed;
+                                saved_album = Some(p.clone());
+                            }
+                            Page::Playlist(p) if !album && p.id == id => {
+                                p.subscribed = subscribed
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(collection) = &mut self.content.collection {
+                        collection.subscribed = subscribed;
+                    }
+                    if album {
+                        if let Some(collection) = saved_album {
+                            let key = format!(
+                                "{}:{}",
+                                self.scope,
+                                serde_json::to_string(&Page::Albums).unwrap()
+                            );
+                            let albums = self.cache.entry(key).or_default();
+                            if subscribed {
+                                if !albums.covers.iter().any(|item| item.id == id) {
+                                    albums.covers.push(collection);
+                                }
+                            } else {
+                                albums.covers.retain(|item| item.id != id);
+                            }
+                        }
+                    }
+                    self.fresh.clear();
+                    self.load(ctx, false, true);
+                    self.status = if subscribed {
+                        "已收藏".into()
+                    } else {
+                        "已取消收藏".into()
+                    };
+                }
                 Ok(Payload::Imported(s)) => {
                     let old_device = self.prefs.device.clone();
                     self.prefs.import_portable(&s.settings);
@@ -1277,7 +1322,8 @@ impl App {
                     let (mut songs, ids) = if album {
                         (api.album(id)?, Vec::new())
                     } else {
-                        api.playlist(id)?
+                        let (songs, ids, _) = api.playlist(id)?;
+                        (songs, ids)
                     };
                     let mut offset = songs.len();
                     while offset < ids.len() {
@@ -1739,22 +1785,51 @@ impl App {
             }
             Page::Playlist(p) | Page::Album(p) => {
                 let album = matches!(&page, Page::Album(_));
+                let details = self
+                    .content
+                    .collection
+                    .clone()
+                    .unwrap_or_else(|| p.clone());
+                let my_id = self
+                    .cache
+                    .get(&format!(
+                        "{}:{}",
+                        self.scope,
+                        serde_json::to_string(&Page::Mine).unwrap()
+                    ))
+                    .and_then(|content| content.person.as_ref())
+                    .map(|person| person.id);
+                let subscribed = if album {
+                    self.cache
+                        .get(&format!(
+                            "{}:{}",
+                            self.scope,
+                            serde_json::to_string(&Page::Albums).unwrap()
+                        ))
+                        .is_some_and(|content| content.covers.iter().any(|item| item.id == p.id))
+                        || p.subscribed
+                } else {
+                    details.subscribed || p.subscribed
+                };
+                let can_subscribe = album || my_id != Some(details.owner);
                 ui.horizontal_top(|ui| {
                     cover(ui, &p.cover, vec2(204., 204.), !self.prefs.offline);
                     ui.vertical(|ui| {
                         ui.label(if album { "专辑" } else { "歌单" });
-                        ui.heading(RichText::new(&p.title).size(32.).strong());
-                        if !p.subtitle.is_empty() {
+                        ui.heading(RichText::new(&details.title).size(32.).strong());
+                        if !details.subtitle.is_empty() {
                             ui.label(if album {
-                                format!("艺术家：{}", p.subtitle)
+                                format!("艺术家：{}", details.subtitle)
                             } else {
-                                format!("创建者：{}", p.subtitle)
+                                format!("创建者：{}", details.subtitle)
                             });
                         }
-                        if !album && p.privacy == 10 {
+                        if !album && details.privacy == 10 {
                             ui.small("私密歌单");
                         }
-                        let count = p.track_count.max(self.content.songs.len() as u64);
+                        let count = details
+                            .track_count
+                            .max(self.content.songs.len() as u64);
                         let duration = self
                             .content
                             .songs
@@ -1762,9 +1837,9 @@ impl App {
                             .map(|song| song.seconds)
                             .sum::<f32>();
                         let date = crate::model::date(if album {
-                            p.publish_time
+                            details.publish_time
                         } else {
-                            p.update_time
+                            details.update_time
                         });
                         let release = date.map_or_else(
                             || format!("{count} 首歌曲"),
@@ -1777,13 +1852,43 @@ impl App {
                             },
                         );
                         ui.small(format!("{release} · {}", time(duration)));
-                        if !album && self.prefs.show_play_counts && p.play_count > 0 {
-                            ui.small(format!("{} 次播放", compact_count(p.play_count)));
+                        if !album && self.prefs.show_play_counts && details.play_count > 0 {
+                            ui.small(format!("{} 次播放", compact_count(details.play_count)));
                         }
-                        if !p.description.is_empty() {
+                        if !details.description.is_empty() {
                             CollapsingHeader::new("简介").show(ui, |ui| {
-                                ui.label(&p.description);
+                                ui.label(&details.description);
                             });
+                        }
+                        if can_subscribe {
+                            ui.add_enabled_ui(
+                                !self.session.is_empty()
+                                    && !self.prefs.offline
+                                    && !self.change_busy,
+                                |ui| {
+                                    if ui
+                                        .button(if subscribed {
+                                            "取消收藏"
+                                        } else if album {
+                                            "收藏专辑"
+                                        } else {
+                                            "收藏歌单"
+                                        })
+                                        .clicked()
+                                    {
+                                        let id = p.id;
+                                        let next = !subscribed;
+                                        self.change(ctx, move |api| {
+                                            if album {
+                                                api.subscribe_album(id, next)?;
+                                            } else {
+                                                api.subscribe_playlist(id, next)?;
+                                            }
+                                            Ok(Payload::CollectionSubscription(id, album, next))
+                                        });
+                                    }
+                                },
+                            );
                         }
                     });
                 });

@@ -77,6 +77,8 @@ pub struct Collection {
     pub description: String,
     #[serde(default)]
     pub privacy: u64,
+    #[serde(default)]
+    pub subscribed: bool,
     pub id: u64,
     pub title: String,
     pub cover: String,
@@ -98,6 +100,7 @@ impl Collection {
             publish_time: v["publishTime"].as_u64().unwrap_or(0),
             description: v["description"].as_str().unwrap_or_default().to_owned(),
             privacy: v["privacy"].as_u64().unwrap_or(0),
+            subscribed: v["subscribed"].as_bool().unwrap_or(false),
             id: v["id"].as_u64()?,
             title: v["name"].as_str()?.into(),
             cover: v
@@ -236,13 +239,15 @@ mod tests {
             "playCount": 12500,
             "trackCount": 42,
             "description": "歌单介绍",
-            "privacy": 10
+            "privacy": 10,
+            "subscribed": true
         })).unwrap();
         assert_eq!(playlist.subtitle, "创建者");
         assert_eq!(playlist.play_count, 12500);
         assert_eq!(playlist.track_count, 42);
         assert_eq!(playlist.description, "歌单介绍");
         assert_eq!(playlist.privacy, 10);
+        assert!(playlist.subscribed);
         assert_eq!(playlist.cover, "https://example.test/cover.jpg");
         let cached: Collection = serde_json::from_value(serde_json::json!({
             "id": 2, "title": "旧缓存", "cover": ""

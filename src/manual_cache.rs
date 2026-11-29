@@ -66,7 +66,9 @@ impl Job {
                     let (mut tracks, ids) = if target.album {
                         (budget.call(&cancel, || api.album(target.item.id))?, vec![])
                     } else {
-                        budget.call(&cancel, || api.playlist(target.item.id))?
+                        let (tracks, ids, _) =
+                            budget.call(&cancel, || api.playlist(target.item.id))?;
+                        (tracks, ids)
                     };
                     if !ids.is_empty() {
                         let mut map: HashMap<u64, Song> =

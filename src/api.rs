@@ -137,6 +137,8 @@ impl Api {
                     "/cloud/token" => c.cloud_upload_token_alloc(&q).await,
                     "/cloud/info" => c.cloud_upload_info(&q).await,
                     "/cloud/publish" => c.cloud_publish(&q).await,
+                    "/playlist/subscribe" => c.playlist_subscribe(&q).await,
+                    "/album/sub" => c.album_sub(&q).await,
                     "/song/download/url" => c.song_download_url(&q).await,
                     "/song/url" => c.song_url(&q).await,
                     "backup/check" => c.cloud_upload_check(&q).await,
@@ -235,7 +237,7 @@ impl Api {
         )?;
         collections(&v["albums"])
     }
-    pub fn playlist(&self, id: u64) -> Result<(Vec<Song>, Vec<u64>)> {
+    pub fn playlist(&self, id: u64) -> Result<(Vec<Song>, Vec<u64>, Option<Collection>)> {
         let v = self.get(
             "/playlist/detail",
             "/v6/playlist/detail",
@@ -247,13 +249,14 @@ impl Api {
         )?;
         let p = &v["playlist"];
         let songs = songs(&p["tracks"])?;
+        let collection = Collection::parse(p);
         let ids = p["trackIds"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|v| v["id"].as_u64())
             .collect();
-        Ok((songs, ids))
+        Ok((songs, ids, collection))
     }
     pub fn details(&self, ids: &[u64]) -> Result<Vec<Song>> {
         if ids.is_empty() {
@@ -924,6 +927,28 @@ impl Api {
         self.get("/playlist/create", "", &[("name", name.into())])?;
         Ok(())
     }
+    pub fn subscribe_playlist(&self, id: u64, subscribe: bool) -> Result<()> {
+        self.get(
+            "/playlist/subscribe",
+            "/playlist/subscribe",
+            &[
+                ("id", id.to_string()),
+                ("t", if subscribe { "1" } else { "2" }.into()),
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn subscribe_album(&self, id: u64, subscribe: bool) -> Result<()> {
+        self.get(
+            "/album/sub",
+            "/album/sub",
+            &[
+                ("id", id.to_string()),
+                ("t", if subscribe { "1" } else { "0" }.into()),
+            ],
+        )?;
+        Ok(())
+    }
     pub fn add_track(&self, playlist: u64, song: u64) -> Result<()> {
         self.get(
             "/playlist/tracks",
@@ -1068,27 +1093,46 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut request = [0; 8192];
-            let n = socket.read(&mut request).unwrap();
-            let request = String::from_utf8_lossy(&request[..n]);
-            assert!(request.starts_with("GET /playlist/detail?") && request.contains("n=50"));
-            assert!(request
-                .to_ascii_lowercase()
-                .contains("cookie: example=value"));
-            let body = r#"{"code":200,"playlist":{"tracks":[{"id":42,"name":"曲目","ar":[],"dt":5000}],"trackIds":[{"id":42},{"id":43}]}}"#;
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
+            for request_number in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = [0; 8192];
+                let n = socket.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..n]);
+                assert!(request
+                    .to_ascii_lowercase()
+                    .contains("cookie: example=value"));
+                let body = if request_number == 0 {
+                    assert!(request.starts_with("GET /playlist/detail?") && request.contains("n=50"));
+                    r#"{"code":200,"playlist":{"id":7,"name":"歌单","trackCount":2,"subscribed":true,"creator":{"userId":9,"nickname":"创建者"},"tracks":[{"id":42,"name":"曲目","ar":[],"dt":5000}],"trackIds":[{"id":42},{"id":43}]}}"#
+                } else if request_number == 1 {
+                    assert!(request.starts_with("GET /playlist/subscribe?"));
+                    assert!(request.contains("id=7") && request.contains("t=1"));
+                    r#"{"code":200}"#
+                } else {
+                    assert!(request.starts_with("GET /album/sub?"));
+                    assert!(request.contains("id=2") && request.contains("t=1"));
+                    r#"{"code":200}"#
+                };
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
         });
         let api = Api::new(&format!("http://{addr}"), "example=value".into()).unwrap();
-        let (tracks, ids) = api.playlist(7).unwrap();
+        let (tracks, ids, collection) = api.playlist(7).unwrap();
         assert_eq!(ids, [42, 43]);
         assert_eq!(tracks[0].seconds, 5.);
+        let collection = collection.unwrap();
+        assert_eq!(collection.title, "歌单");
+        assert_eq!(collection.track_count, 2);
+        assert_eq!(collection.subtitle, "创建者");
+        assert!(collection.subscribed);
+        api.subscribe_playlist(7, true).unwrap();
+        api.subscribe_album(2, true).unwrap();
         server.join().unwrap();
     }
     #[test]
