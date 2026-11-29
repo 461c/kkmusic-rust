@@ -205,6 +205,7 @@ enum Payload {
     Login(i64, String),
     LastFm(String, String),
     Scrobbled,
+    PlaySongs(u64, Vec<Song>),
     Changed(Option<(u64, bool)>),
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -904,6 +905,15 @@ impl App {
                     }
                 }
                 Ok(Payload::Scrobbled) => {}
+                Ok(Payload::PlaySongs(source, songs)) => {
+                    if songs.is_empty() {
+                        self.status = "歌单中没有可播放的歌曲".into();
+                    } else {
+                        self.queue = songs;
+                        self.play(ctx, 0);
+                        self.source_id = source;
+                    }
+                }
                 Ok(Payload::Imported(s)) => {
                     let old_device = self.prefs.device.clone();
                     self.prefs.import_portable(&s.settings);
@@ -1149,7 +1159,9 @@ impl App {
     fn covers(&mut self, ui: &mut Ui, ctx: &Context) {
         let cols = (ui.available_width() / 212.).floor().clamp(2., 6.) as usize;
         let w = (ui.available_width() - 16. * (cols - 1) as f32) / cols as f32;
+        let can_play = matches!(self.page(), Page::Explore(_));
         let mut open = None;
+        let mut play_playlist = None;
         for row in self.content.covers.chunks(cols) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.;
@@ -1175,6 +1187,9 @@ impl App {
                         if p.play_count > 0 {
                             ui.small(format!("{} 次播放", compact_count(p.play_count)));
                         }
+                        if can_play && ui.small_button("▶ 播放").clicked() {
+                            play_playlist = Some(p.clone());
+                        }
                     });
                 }
             });
@@ -1195,6 +1210,39 @@ impl App {
                     _ => Page::Playlist(p),
                 },
             );
+        }
+        if let Some(playlist) = play_playlist {
+            let key = format!(
+                "{}:{}",
+                self.scope,
+                serde_json::to_string(&Page::Playlist(playlist.clone())).unwrap()
+            );
+            if let Some(songs) = self
+                .cache
+                .get(&key)
+                .filter(|content| !content.more)
+                .map(|content| content.songs.clone())
+                .filter(|songs| !songs.is_empty())
+            {
+                self.queue = songs;
+                self.play(ctx, 0);
+                self.source_id = playlist.id;
+            } else {
+                let id = playlist.id;
+                self.page_id += 1;
+                self.loading = true;
+                self.status = "正在读取歌单…".into();
+                self.task(ctx, Job::Page, self.page_id, move |api| {
+                    let (mut songs, ids) = api.playlist(id)?;
+                    let mut offset = songs.len();
+                    while offset < ids.len() {
+                        let end = (offset + 50).min(ids.len());
+                        songs.extend(api.details(&ids[offset..end])?);
+                        offset = end;
+                    }
+                    Ok(Payload::PlaySongs(id, songs))
+                });
+            }
         }
     }
     fn change(
