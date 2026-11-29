@@ -69,6 +69,14 @@ pub struct Collection {
     pub subtitle: String,
     #[serde(default)]
     pub play_count: u64,
+    #[serde(default)]
+    pub track_count: u64,
+    #[serde(default)]
+    pub publish_time: u64,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub privacy: u64,
     pub id: u64,
     pub title: String,
     pub cover: String,
@@ -86,6 +94,10 @@ impl Collection {
                 .unwrap_or_default()
                 .to_owned(),
             play_count: v["playCount"].as_u64().or_else(|| v["play_count"].as_u64()).unwrap_or(0),
+            track_count: v["trackCount"].as_u64().or_else(|| v["size"].as_u64()).unwrap_or(0),
+            publish_time: v["publishTime"].as_u64().unwrap_or(0),
+            description: v["description"].as_str().unwrap_or_default().to_owned(),
+            privacy: v["privacy"].as_u64().unwrap_or(0),
             id: v["id"].as_u64()?,
             title: v["name"].as_str()?.into(),
             cover: v
@@ -159,10 +171,33 @@ pub fn time(seconds: f32) -> String {
     let t = seconds as u32;
     format!("{}:{:02}", t / 60, t % 60)
 }
+pub fn date(milliseconds: u64) -> Option<String> {
+    if milliseconds == 0 {
+        return None;
+    }
+    let z = (milliseconds / 86_400_000) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524
+        - day_of_era / 146_096)
+        / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_part = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_part + 2) / 5 + 1;
+    let month = month_part + if month_part < 10 { 3 } else { -9 };
+    let year = year + if month <= 2 { 1 } else { 0 };
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn formats_playlist_dates_from_service_timestamps() {
+        assert_eq!(date(1_609_459_200_000).as_deref(), Some("2021-01-01"));
+        assert_eq!(date(0), None);
+    }
     #[test]
     fn translated_lines_align_by_timestamp() {
         let text = LyricText {
@@ -198,10 +233,16 @@ mod tests {
             "name": "歌单",
             "coverImgUrl": "https://example.test/cover.jpg",
             "creator": {"userId": 9, "nickname": "创建者"},
-            "playCount": 12500
+            "playCount": 12500,
+            "trackCount": 42,
+            "description": "歌单介绍",
+            "privacy": 10
         })).unwrap();
         assert_eq!(playlist.subtitle, "创建者");
         assert_eq!(playlist.play_count, 12500);
+        assert_eq!(playlist.track_count, 42);
+        assert_eq!(playlist.description, "歌单介绍");
+        assert_eq!(playlist.privacy, 10);
         assert_eq!(playlist.cover, "https://example.test/cover.jpg");
         let cached: Collection = serde_json::from_value(serde_json::json!({
             "id": 2, "title": "旧缓存", "cover": ""

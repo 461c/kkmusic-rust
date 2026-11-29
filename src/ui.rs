@@ -1738,9 +1738,54 @@ impl App {
                 }
             }
             Page::Playlist(p) | Page::Album(p) => {
-                ui.horizontal(|ui| {
-                    cover(ui, &p.cover, vec2(160., 160.), !self.prefs.offline);
-                    ui.heading(&p.title);
+                let album = matches!(&page, Page::Album(_));
+                ui.horizontal_top(|ui| {
+                    cover(ui, &p.cover, vec2(204., 204.), !self.prefs.offline);
+                    ui.vertical(|ui| {
+                        ui.label(if album { "专辑" } else { "歌单" });
+                        ui.heading(RichText::new(&p.title).size(32.).strong());
+                        if !p.subtitle.is_empty() {
+                            ui.label(if album {
+                                format!("艺术家：{}", p.subtitle)
+                            } else {
+                                format!("创建者：{}", p.subtitle)
+                            });
+                        }
+                        if !album && p.privacy == 10 {
+                            ui.small("私密歌单");
+                        }
+                        let count = p.track_count.max(self.content.songs.len() as u64);
+                        let duration = self
+                            .content
+                            .songs
+                            .iter()
+                            .map(|song| song.seconds)
+                            .sum::<f32>();
+                        let date = crate::model::date(if album {
+                            p.publish_time
+                        } else {
+                            p.update_time
+                        });
+                        let release = date.map_or_else(
+                            || format!("{count} 首歌曲"),
+                            |date| {
+                                if album {
+                                    format!("{date} · {count} 首歌曲")
+                                } else {
+                                    format!("更新于 {date} · {count} 首歌曲")
+                                }
+                            },
+                        );
+                        ui.small(format!("{release} · {}", time(duration)));
+                        if !album && self.prefs.show_play_counts && p.play_count > 0 {
+                            ui.small(format!("{} 次播放", compact_count(p.play_count)));
+                        }
+                        if !p.description.is_empty() {
+                            CollapsingHeader::new("简介").show(ui, |ui| {
+                                ui.label(&p.description);
+                            });
+                        }
+                    });
                 });
                 ui.add_space(16.);
                 self.songs(ui, ctx);
