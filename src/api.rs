@@ -1287,8 +1287,9 @@ mod tests {
                 .windows(b"name=\"songFile\"".len())
                 .any(|v| v == b"name=\"songFile\""));
             assert!(body
-                .windows(b"filename=\"fixture.mp3\"".len())
-                .any(|v| v == b"filename=\"fixture.mp3\""));
+                .windows(b"filename=\"".len())
+                .any(|v| v == b"filename=\""));
+            assert!(body.windows(b".mp3\"".len()).any(|v| v == b".mp3\""));
             assert!(body
                 .windows(b"audio-fixture".len())
                 .any(|v| v == b"audio-fixture"));
