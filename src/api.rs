@@ -1,9 +1,13 @@
 use crate::model::{Activity, Collection, Person, Song};
+use md5::{Digest, Md5};
 use reqwest::blocking::Client;
 use serde_json::Value;
 use std::{io::Read, sync::Arc, time::Duration};
 
 type Result<T> = std::result::Result<T, String>;
+const LASTFM_API_KEY: &str = "09c55292403d961aa517ff7f5e8a3d9c";
+const LASTFM_API_SECRET: &str = "307c9fda32b3904e53654baff215cb67";
+const LASTFM_URL: &str = "https://ws.audioscrobbler.com/2.0/";
 #[derive(Clone)]
 pub struct Api {
     native: ncm_api_rs::ApiClient,
@@ -444,6 +448,111 @@ impl Api {
         )?;
         Ok(())
     }
+    pub fn lastfm_auth_url() -> String {
+        format!(
+            "https://www.last.fm/api/auth/?api_key={LASTFM_API_KEY}&cb=https://music.qier222.com/lastfm/callback"
+        )
+    }
+    pub fn lastfm_session(&self, token: &str) -> Result<(String, String)> {
+        let token = reqwest::Url::parse(token)
+            .ok()
+            .and_then(|url| {
+                url.query_pairs()
+                    .find(|(key, _)| key == "token")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .unwrap_or_else(|| token.to_owned());
+        let mut params = vec![
+            ("api_key", LASTFM_API_KEY.to_owned()),
+            ("method", "auth.getSession".to_owned()),
+            ("token", token),
+        ];
+        params.push(("api_sig", lastfm_signature(&params)));
+        params.push(("format", "json".into()));
+        let response = self
+            .http
+            .get(LASTFM_URL)
+            .query(&params)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("Last.fm 连接失败：{}", e.without_url()))?;
+        let value: Value = response
+            .json()
+            .map_err(|_| "Last.fm 返回的数据格式错误".to_owned())?;
+        if let Some(error) = lastfm_error(&value) {
+            return Err(error);
+        }
+        let name = value["session"]["name"]
+            .as_str()
+            .ok_or("Last.fm 没有返回账号名称")?
+            .to_owned();
+        let key = value["session"]["key"]
+            .as_str()
+            .ok_or("Last.fm 没有返回会话密钥")?
+            .to_owned();
+        Ok((name, key))
+    }
+    pub fn lastfm_now_playing(&self, key: &str, song: &Song) -> Result<()> {
+        let mut params = vec![
+            ("artist", song.artist.clone()),
+            ("track", song.title.clone()),
+            ("duration", (song.seconds.max(0.) as u64).to_string()),
+        ];
+        if !song.album.is_empty() {
+            params.push(("album", song.album.clone()));
+        }
+        self.lastfm_post("track.updateNowPlaying", key, params)
+            .map(|_| ())
+    }
+    pub fn lastfm_scrobble(&self, key: &str, song: &Song, seconds: u64) -> Result<()> {
+        if seconds == 0 {
+            return Ok(());
+        }
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_sub(seconds);
+        let mut params = vec![
+            ("artist", song.artist.clone()),
+            ("track", song.title.clone()),
+            ("timestamp", timestamp.to_string()),
+            ("duration", (song.seconds.max(0.) as u64).to_string()),
+        ];
+        if !song.album.is_empty() {
+            params.push(("album", song.album.clone()));
+        }
+        self.lastfm_post("track.scrobble", key, params).map(|_| ())
+    }
+    fn lastfm_post(
+        &self,
+        method: &str,
+        key: &str,
+        values: Vec<(&'static str, String)>,
+    ) -> Result<Value> {
+        let mut params = vec![
+            ("api_key", LASTFM_API_KEY.to_owned()),
+            ("method", method.to_owned()),
+            ("sk", key.to_owned()),
+        ];
+        params.extend(values);
+        params.push(("api_sig", lastfm_signature(&params)));
+        params.push(("format", "json".into()));
+        let response = self
+            .http
+            .post(LASTFM_URL)
+            .form(&params)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("Last.fm 连接失败：{}", e.without_url()))?;
+        let value: Value = response
+            .json()
+            .map_err(|_| "Last.fm 返回的数据格式错误".to_owned())?;
+        if let Some(error) = lastfm_error(&value) {
+            return Err(error);
+        }
+        Ok(value)
+    }
     pub fn lyrics(&self, id: u64) -> Result<crate::model::LyricText> {
         let v = self.get(
             "/lyric",
@@ -728,6 +837,26 @@ fn stamp() -> String {
         .as_millis()
         .to_string()
 }
+fn lastfm_signature(params: &[(&str, String)]) -> String {
+    let mut sorted = params.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    let mut source = sorted
+        .iter()
+        .map(|(key, value)| format!("{key}{value}"))
+        .collect::<String>();
+    source.push_str(LASTFM_API_SECRET);
+    format!("{:x}", Md5::digest(source.as_bytes()))
+}
+fn lastfm_error(value: &Value) -> Option<String> {
+    value["error"]
+        .as_i64()
+        .map(|code| {
+            format!(
+                "Last.fm 请求失败（{code}）：{}",
+                value["message"].as_str().unwrap_or("未知错误")
+            )
+        })
+}
 fn collections(v: &Value) -> Result<Vec<Collection>> {
     Ok(v.as_array()
         .ok_or("缺少歌单数据")?
@@ -920,6 +1049,17 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(cookie, "MUSIC_U=fixture");
         server.join().unwrap();
+    }
+    #[test]
+    fn lastfm_signature_sorts_parameters_before_hashing() {
+        assert_eq!(
+            lastfm_signature(&[
+                ("token", "token".into()),
+                ("method", "auth.getSession".into()),
+                ("api_key", "key".into()),
+            ]),
+            "0f06ca04c73bdcd435e71b119c7d3d47"
+        );
     }
 }
 

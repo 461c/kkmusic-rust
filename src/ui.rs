@@ -77,6 +77,7 @@ struct Preferences {
     repeat: u8,
     shuffle: bool,
     categories: Vec<String>,
+    lastfm_name: String,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -96,6 +97,7 @@ impl Default for Preferences {
             repeat: 0,
             shuffle: false,
             categories: crate::categories::defaults(),
+            lastfm_name: String::new(),
         }
     }
 }
@@ -192,6 +194,7 @@ enum Payload {
     Lyrics(LyricText),
     Qr(String, String),
     Login(i64, String),
+    LastFm(String, String),
     Scrobbled,
     Changed(Option<(u64, bool)>),
 }
@@ -203,6 +206,7 @@ enum Job {
     Login,
     Change,
     Scrobble,
+    LastFm,
 }
 struct Event(Job, u64, Result<Payload, String>);
 pub struct App {
@@ -263,6 +267,8 @@ pub struct App {
     login_password: String,
     login_phone: bool,
     login_country_code: String,
+    lastfm_key: String,
+    lastfm_token: String,
     mine_tab: usize,
     editing_playlist: String,
     library_query: String,
@@ -312,6 +318,10 @@ impl App {
         let session = crate::desktop::session(&prefs.base);
         #[cfg(not(windows))]
         let session = String::new();
+        #[cfg(windows)]
+        let lastfm_key = crate::desktop::session("last.fm");
+        #[cfg(not(windows))]
+        let lastfm_key = String::new();
         let api = Api::new(&prefs.base, session.clone()).unwrap_or_else(|_| {
             prefs.base.clear();
             Api::new("", String::new()).unwrap()
@@ -419,6 +429,8 @@ impl App {
             login_password: String::new(),
             login_phone: false,
             login_country_code: "86".into(),
+            lastfm_key,
+            lastfm_token: String::new(),
             mine_tab: 0,
             editing_playlist: String::new(),
             library_query: String::new(),
@@ -683,7 +695,12 @@ impl App {
         self.play(ctx, next);
     }
     fn scrobble(&mut self, ctx: &Context, completed: bool) {
-        if self.scrobbled || self.prefs.offline || self.session.is_empty() {
+        if self.scrobbled || self.prefs.offline {
+            return;
+        }
+        let netease = !self.session.is_empty();
+        let lastfm_key = self.lastfm_key.clone();
+        if !netease && lastfm_key.is_empty() {
             return;
         }
         let Some(song) = self.queue.get(self.index).cloned() else {
@@ -699,8 +716,16 @@ impl App {
         }
         self.scrobbled = true;
         let source_id = self.source_id;
+        let duration = self.duration.max(0.) as u64;
         self.task(ctx, Job::Scrobble, self.scope, move |api| {
-            api.scrobble(song.id, source_id, seconds)?;
+            if netease {
+                let _ = api.scrobble(song.id, source_id, seconds);
+            }
+            if !lastfm_key.is_empty()
+                && (seconds >= 240 || (duration > 0 && seconds >= duration / 2))
+            {
+                let _ = api.lastfm_scrobble(&lastfm_key, &song, seconds);
+            }
             Ok(Payload::Scrobbled)
         });
     }
@@ -780,6 +805,7 @@ impl App {
                 Job::Login => self.login_id,
                 Job::Change => self.scope,
                 Job::Scrobble => self.scope,
+                Job::LastFm => self.scope,
             };
             if expected != id {
                 continue;
@@ -817,6 +843,22 @@ impl App {
                     }
                 }
                 Ok(Payload::Exported(msg)) => self.status = msg,
+                Ok(Payload::LastFm(name, key)) => {
+                    #[cfg(windows)]
+                    let persisted: std::result::Result<(), String> =
+                        crate::desktop::persist("last.fm", &key);
+                    #[cfg(not(windows))]
+                    let persisted: std::result::Result<(), String> = Ok(());
+                    match persisted {
+                        Ok(()) => {
+                            self.lastfm_key = key;
+                            self.prefs.lastfm_name = name;
+                            self.lastfm_token.clear();
+                            self.status = "Last.fm 已连接".into();
+                        }
+                        Err(e) => self.status = format!("无法安全保存 Last.fm 会话：{e}"),
+                    }
+                }
                 Ok(Payload::Scrobbled) => {}
                 Ok(Payload::Imported(s)) => {
                     let old_device = self.prefs.device.clone();
@@ -943,7 +985,19 @@ impl App {
                             .start(bytes, self.prefs.volume)
                     })();
                     match result {
-                        Ok(d) if d > 0. => self.duration = d,
+                        Ok(d) if d > 0. => {
+                            self.duration = d;
+                            if !self.lastfm_key.is_empty() {
+                                if let Some(mut song) = self.queue.get(self.index).cloned() {
+                                    song.seconds = d;
+                                    let key = self.lastfm_key.clone();
+                                    self.task(ctx, Job::Scrobble, self.scope, move |api| {
+                                        let _ = api.lastfm_now_playing(&key, &song);
+                                        Ok(Payload::Scrobbled)
+                                    });
+                                }
+                            }
+                        }
                         Err(e) => self.status = e,
                         _ => {}
                     }
@@ -2265,6 +2319,57 @@ impl App {
                     }
                 } else if ui.button("退出登录").clicked() {
                     self.switch_account(ctx, self.prefs.base.clone(), String::new());
+                }
+                ui.add_space(16.);
+                ui.separator();
+                ui.label("Last.fm 听歌同步");
+                if !self.lastfm_key.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "已连接{}",
+                            if self.prefs.lastfm_name.is_empty() {
+                                String::new()
+                            } else {
+                                format!("：{}", self.prefs.lastfm_name)
+                            }
+                        ));
+                        if ui.button("断开连接").clicked() {
+                            #[cfg(windows)]
+                            let result = crate::desktop::persist("last.fm", "");
+                            #[cfg(not(windows))]
+                            let result: std::result::Result<(), String> = Ok(());
+                            match result {
+                                Ok(()) => {
+                                    self.lastfm_key.clear();
+                                    self.prefs.lastfm_name.clear();
+                                    self.status = "已断开 Last.fm".into();
+                                }
+                                Err(e) => self.status = format!("无法删除 Last.fm 凭据：{e}"),
+                            }
+                        }
+                    });
+                } else {
+                    ui.hyperlink_to("打开 Last.fm 授权页面", Api::lastfm_auth_url());
+                    ui.label("授权后复制回跳地址中的 token 或完整地址，并粘贴到这里。");
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [330., 30.],
+                            TextEdit::singleline(&mut self.lastfm_token).hint_text("Last.fm token"),
+                        );
+                        if ui
+                            .add_enabled(
+                                !self.lastfm_token.trim().is_empty() && !self.prefs.offline,
+                                Button::new("连接"),
+                            )
+                            .clicked()
+                        {
+                            let token = self.lastfm_token.trim().to_owned();
+                            self.task(ctx, Job::LastFm, self.scope, move |api| {
+                                api.lastfm_session(&token)
+                                    .map(|(name, key)| Payload::LastFm(name, key))
+                            });
+                        }
+                    });
                 }
                 ui.add_space(24.);
                 ui.hyperlink_to(
