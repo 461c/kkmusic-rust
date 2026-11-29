@@ -193,6 +193,18 @@ impl Api {
         )?;
         collections(&v[key])
     }
+    pub fn new_albums(&self, offset: usize) -> Result<Vec<Collection>> {
+        let v = self.get(
+            "/album/new",
+            "/album/new",
+            &[
+                ("area", "EA".into()),
+                ("limit", "100".into()),
+                ("offset", offset.to_string()),
+            ],
+        )?;
+        collections(&v["albums"])
+    }
     pub fn playlist(&self, id: u64) -> Result<(Vec<Song>, Vec<u64>)> {
         let v = self.get(
             "/playlist/detail",

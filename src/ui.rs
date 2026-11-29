@@ -15,6 +15,7 @@ use std::{
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 enum Page {
     Explore(String),
+    NewAlbums,
     Mine,
     People,
     Profile(u64, Section),
@@ -487,6 +488,12 @@ impl App {
                         }
                     }
                 }
+                Page::NewAlbums => {
+                    let list = api.new_albums(c.offset)?;
+                    c.more = list.len() == 100;
+                    c.offset += list.len();
+                    c.covers.extend(list);
+                }
                 Page::Playlist(p) => {
                     if !more {
                         let (songs, ids) = api.playlist(p.id)?;
@@ -922,9 +929,12 @@ impl App {
                         self.load(ctx, false, false);
                     }
                     ui.separator();
-                    if ui.selectable_label(matches!(self.page(), Page::Explore(_)), "发现").clicked() {
+                        if ui.selectable_label(matches!(self.page(), Page::Explore(_)), "发现").clicked() {
                         self.go(ctx, Page::Explore("全部".into()));
                     }
+                        if ui.selectable_label(matches!(self.page(), Page::NewAlbums), "新专辑").clicked() {
+                            self.go(ctx, Page::NewAlbums);
+                        }
                     if ui.selectable_label(matches!(self.page(), Page::Mine | Page::Profile(..) | Page::Albums | Page::People | Page::Playlist(_) | Page::Album(_)), "音乐库").clicked() {
                         self.go(ctx, Page::Mine);
                     }
@@ -969,7 +979,7 @@ impl App {
             self.go(
                 ctx,
                 match self.page() {
-                    Page::SearchCards(_, 10) | Page::Albums => Page::Album(p),
+                    Page::SearchCards(_, 10) | Page::Albums | Page::NewAlbums => Page::Album(p),
                     Page::SearchCards(_, 100) => Page::Artist(p),
                     Page::SearchCards(_, 1004) => Page::Video(p.id, p.title),
                     _ => Page::Playlist(p),
@@ -1301,6 +1311,11 @@ impl App {
                 }
             }
             Page::People => self.manage_people(ui, ctx),
+            Page::NewAlbums => {
+                ui.heading(RichText::new("新专辑").size(36.).strong());
+                ui.add_space(18.);
+                self.covers(ui, ctx);
+            }
             Page::Albums => {
                 ui.heading("收藏专辑");
                 self.covers(ui, ctx);
