@@ -69,7 +69,11 @@ struct Preferences {
     theme_color: String,
     lyric_size: f32,
     lyric_mode: u8,
+    lyrics_background: bool,
     floating: bool,
+    show_play_counts: bool,
+    cover_play_button: bool,
+    song_subtitle: bool,
     close_action: String,
     volume: f32,
     cache: bool,
@@ -90,7 +94,11 @@ impl Default for Preferences {
             theme_color: "default".into(),
             lyric_size: 28.,
             lyric_mode: 1,
+            lyrics_background: true,
             floating: true,
+            show_play_counts: true,
+            cover_play_button: true,
+            song_subtitle: false,
             close_action: "询问".into(),
             volume: 0.7,
             cache: true,
@@ -109,7 +117,10 @@ impl Preferences {
         json!({"appearance":match self.theme.as_str(){"深色"=>"dark","浅色"=>"light",_=>"auto"},
             "enabledPlaylistCategories": self.categories,
             "musicQuality":match self.quality.as_str(){"standard"=>json!(128000),"higher"=>json!(192000),"lossless"=>json!("flac"),"hires"=>json!(999000),_=>json!(320000)},
-            "lyricFontSize":self.lyric_size.round() as u32,"showLyricsTranslation":self.lyric_mode!=0,"floatingPlayer":self.floating,
+            "lyricFontSize":self.lyric_size.round() as u32,"showLyricsTranslation":self.lyric_mode!=0,
+            "lyricsBackground":self.lyrics_background,"floatingPlayer":self.floating,
+            "showPlayCounts":self.show_play_counts,"showCoverPlayButton":self.cover_play_button,
+            "subTitleDefault":self.song_subtitle,
             "outputDevice":if self.device.is_empty(){"default"}else{&self.device},"automaticallyCacheSongs":self.cache,
             "archiveMode":self.offline,"cacheLimit":if self.cache_mb==0{json!(false)}else{json!(self.cache_mb)},
             "closeAppOption":match self.close_action.as_str(){"退出"=>"exit","收起到托盘"=>"minimizeToTray",_=>"ask"},
@@ -163,8 +174,20 @@ impl Preferences {
         if let Some(v) = v["showLyricsTranslation"].as_bool() {
             self.lyric_mode = u8::from(v);
         }
+        if let Some(v) = v["lyricsBackground"].as_bool() {
+            self.lyrics_background = v;
+        }
         if let Some(v) = v["floatingPlayer"].as_bool() {
             self.floating = v;
+        }
+        if let Some(v) = v["showPlayCounts"].as_bool() {
+            self.show_play_counts = v;
+        }
+        if let Some(v) = v["showCoverPlayButton"].as_bool() {
+            self.cover_play_button = v;
+        }
+        if let Some(v) = v["subTitleDefault"].as_bool() {
+            self.song_subtitle = v;
         }
         if let Some(v) = v["outputDevice"].as_str() {
             self.device = if v == "default" {
@@ -1181,13 +1204,16 @@ impl App {
                         {
                             open = Some(p.clone());
                         }
-                        if !p.subtitle.is_empty() {
+                        if self.prefs.song_subtitle && !p.subtitle.is_empty() {
                             ui.small(RichText::new(&p.subtitle).weak());
                         }
-                        if p.play_count > 0 {
+                        if self.prefs.show_play_counts && p.play_count > 0 {
                             ui.small(format!("{} 次播放", compact_count(p.play_count)));
                         }
-                        if can_play && ui.small_button("▶ 播放").clicked() {
+                        if can_play
+                            && self.prefs.cover_play_button
+                            && ui.small_button("▶ 播放").clicked()
+                        {
                             play_playlist = Some(p.clone());
                         }
                     });
@@ -2287,7 +2313,11 @@ impl App {
             }
             2 => {
                 ui.checkbox(&mut self.prefs.floating, "悬浮播放器");
+                ui.checkbox(&mut self.prefs.show_play_counts, "显示歌单播放次数");
+                ui.checkbox(&mut self.prefs.cover_play_button, "显示歌单播放按钮");
+                ui.checkbox(&mut self.prefs.song_subtitle, "显示歌单简介");
                 ui.add(Slider::new(&mut self.prefs.lyric_size, 18.0..=52.0).text("歌词字号"));
+                ui.checkbox(&mut self.prefs.lyrics_background, "歌词页显示专辑封面背景");
                 ui.label("外观");
                 ui.horizontal(|ui| {
                     for mode in ["自动", "浅色", "深色"] {
@@ -3144,13 +3174,48 @@ impl eframe::App for App {
                     .unwrap_or("YesPlayMusic"),
             );
         }
+        let lyric_background = if self.show_lyrics && self.prefs.lyrics_background {
+            self.queue
+                .get(self.index)
+                .and_then(|song| artwork_uri(ctx, &song.cover, !self.prefs.offline))
+        } else {
+            None
+        };
+        if let Some(uri) = &lyric_background {
+            let rect = ctx.screen_rect();
+            Area::new("lyrics-background".into())
+                .order(Order::Background)
+                .fixed_pos(rect.min)
+                .show(ctx, |ui| {
+                    let (area, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
+                    ui.put(
+                        area,
+                        Image::new(uri.clone())
+                            .fit_to_exact_size(rect.size())
+                            .tint(Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                    );
+                    ui.painter().rect_filled(
+                        area,
+                        0.,
+                        if ui.visuals().dark_mode {
+                            Color32::from_rgba_unmultiplied(12, 12, 13, 180)
+                        } else {
+                            Color32::from_rgba_unmultiplied(250, 250, 251, 180)
+                        },
+                    );
+                });
+        }
         if !self.show_lyrics {
             self.nav(ctx);
         }
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(ctx.style().visuals.panel_fill)
+                    .fill(if lyric_background.is_some() {
+                        Color32::TRANSPARENT
+                    } else {
+                        ctx.style().visuals.panel_fill
+                    })
                     .inner_margin(Margin::symmetric((ctx.screen_rect().width() * 0.1).clamp(44., 144.) as i8, 20)),
             )
             .show(ctx, |ui| {
@@ -3214,10 +3279,18 @@ mod tests {
     fn theme_palette_is_persisted_and_uses_light_or_dark_accents() {
         let mut prefs = Preferences::default();
         prefs.theme_color = "forest".into();
+        prefs.lyrics_background = false;
+        prefs.cover_play_button = false;
+        prefs.show_play_counts = false;
+        prefs.song_subtitle = true;
         let portable = prefs.portable();
         let mut restored = Preferences::default();
         restored.import_portable(&portable);
         assert_eq!(restored.theme_color, "forest");
+        assert!(!restored.lyrics_background);
+        assert!(!restored.cover_play_button);
+        assert!(!restored.show_play_counts);
+        assert!(restored.song_subtitle);
         assert_eq!(theme_accent("sunset", false), Color32::from_rgb(221, 36, 118));
         assert_eq!(theme_accent("sunset", true), Color32::from_rgb(255, 111, 165));
     }
