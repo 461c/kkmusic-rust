@@ -209,6 +209,41 @@ impl BytesLoader for Artwork {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Write, net::TcpListener};
+
+    #[test]
+    fn cover_download_retries_without_image_parameters() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let image = include_bytes!("../assets/icon.png").to_vec();
+        let expected = image.clone();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = [0; 4096];
+                let n = socket.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..n]);
+                assert!(request.to_ascii_lowercase().contains("referer: https://music.163.com/"));
+                if attempt == 0 {
+                    assert!(request.starts_with("GET /cover?param=1 "));
+                    socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    assert!(request.starts_with("GET /cover "));
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", image.len()).unwrap();
+                    socket.write_all(&image).unwrap();
+                }
+            }
+        });
+        let client = reqwest::blocking::Client::new();
+        let downloaded = download(&client, &format!("http://{addr}/cover?param=1")).unwrap();
+        assert_eq!(downloaded, expected);
+        server.join().unwrap();
+    }
+}
+
 pub fn save_manual(
     scope: u64,
     url: &str,

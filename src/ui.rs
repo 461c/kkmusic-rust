@@ -898,11 +898,7 @@ impl App {
     }
     fn nav(&mut self, ctx: &Context) {
         TopBottomPanel::top("navbar")
-            .frame(
-                Frame::new()
-                    .inner_margin(Margin::symmetric(36, 10))
-                    .fill(ctx.style().visuals.panel_fill),
-            )
+            .frame(Frame::new().inner_margin(Margin::symmetric(32, 10)).fill(ctx.style().visuals.panel_fill))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui
@@ -925,33 +921,18 @@ impl App {
                         self.show_lyrics = false;
                         self.load(ctx, false, false);
                     }
-                    let center = ui.max_rect().center().x;
-                    ui.add_space((center - ui.cursor().left() - 60.).max(0.));
-                    if ui
-                        .selectable_label(
-                            matches!(self.page(), Page::Explore(_)),
-                            RichText::new("发现").size(19.).strong(),
-                        )
-                        .clicked()
-                    {
+                    ui.separator();
+                    if ui.selectable_label(matches!(self.page(), Page::Explore(_)), "发现").clicked() {
                         self.go(ctx, Page::Explore("全部".into()));
                     }
-                    if ui
-                        .selectable_label(
-                            matches!(
-                                self.page(),
-                                Page::Mine | Page::Profile(..) | Page::Albums | Page::People
-                            ),
-                            RichText::new("我的").size(19.).strong(),
-                        )
-                        .clicked()
-                    {
+                    if ui.selectable_label(matches!(self.page(), Page::Mine | Page::Profile(..) | Page::Albums | Page::People | Page::Playlist(_) | Page::Album(_)), "音乐库").clicked() {
                         self.go(ctx, Page::Mine);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, 11, "设置", 25., false).clicked() {
+                        if icon_button(ui, 11, "设置", 22., matches!(self.page(), Page::Settings)).clicked() {
                             self.go(ctx, Page::Settings);
                         }
+                        ui.label(RichText::new("YesPlayMusic").weak().size(13.));
                     });
                 });
             });
@@ -2075,7 +2056,11 @@ impl App {
                             if cover(ui, &title.cover, vec2(42., 42.), !self.prefs.offline)
                                 .clicked()
                             {
-                                self.show_lyrics = true;
+                                if let Some(album) = title.record.clone() {
+                                    self.go(ctx, Page::Album(album));
+                                } else {
+                                    self.show_lyrics = true;
+                                }
                             }
                             ui.allocate_ui_with_layout(
                                 vec2(w * 0.24, 42.),
@@ -2087,6 +2072,19 @@ impl App {
                                     ui.small(&title.artist);
                                 },
                             );
+                            if self.pending_audio {
+                                ui.spinner();
+                            }
+                            if let Some(liked) = self.favorite_ids.as_ref().map(|ids| ids.contains(&title.id)) {
+                                if ui.small_button(if liked { "♥" } else { "♡" }).on_hover_text(if liked { "取消喜欢" } else { "喜欢歌曲" }).clicked()
+                                    && !self.session.is_empty() && !self.prefs.offline && !self.change_busy {
+                                    let id = title.id;
+                                    self.change(ctx, move |api| {
+                                        api.favorite(id, !liked)?;
+                                        Ok(Payload::Changed(Some((id, !liked))))
+                                    });
+                                }
+                            }
                             if icon_button(ui, 2, "上一首", 22., false).clicked() {
                                 self.advance(ctx, -1, false);
                             }
@@ -2209,7 +2207,7 @@ impl App {
                     }
                     for (i, (t, line)) in self.lyrics.iter().enumerate() {
                         let active = current == Some(i);
-                        let r = ui.add(
+                            let r = ui.add(
                             Label::new(RichText::new(line).size(self.prefs.lyric_size).color(
                                 if active {
                                     ui.visuals().strong_text_color()
@@ -2505,6 +2503,18 @@ impl eframe::App for App {
             "浅色" => ThemePreference::Light,
             "深色" => ThemePreference::Dark,
             _ => ThemePreference::System,
+        });
+        ctx.style_mut(|style| {
+            let accent = Color32::from_rgb(51, 94, 234);
+            style.visuals.selection.bg_fill = accent.gamma_multiply(0.28);
+            style.visuals.widgets.active.bg_fill = accent;
+            style.visuals.widgets.hovered.bg_fill = accent.gamma_multiply(0.24);
+            style.visuals.hyperlink_color = accent;
+            style.visuals.panel_fill = if style.visuals.dark_mode {
+                Color32::from_rgb(12, 12, 13)
+            } else {
+                Color32::from_rgb(250, 250, 251)
+            };
         });
         if self.startup {
             self.startup = false;

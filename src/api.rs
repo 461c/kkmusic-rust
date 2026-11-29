@@ -342,13 +342,22 @@ impl Api {
                 _ => "128000",
             };
             let legacy = [("id", id.to_string()), ("br", bitrate.into())];
-            let result = self
+            let read_url = |v: Value| {
+                v["data"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|v| v["url"].as_str())
+                    .map(str::to_owned)
+            };
+            let url = self
                 .get("/song/url/v1", "/song/url/v1", &params)
-                .or_else(|_| self.get("/song/url", "/song/url", &legacy));
-            let url = result
                 .ok()
-                .and_then(|v| v["data"].as_array().and_then(|a| a.first()).cloned())
-                .and_then(|v| v["url"].as_str().map(str::to_owned));
+                .and_then(read_url)
+                .or_else(|| {
+                    self.get("/song/url", "/song/url", &legacy)
+                        .ok()
+                        .and_then(read_url)
+                });
             let Some(url) = url else {
                 failures.push(*level);
                 continue;
@@ -571,6 +580,45 @@ mod tests {
         let (tracks, ids) = api.playlist(7).unwrap();
         assert_eq!(ids, [42, 43]);
         assert_eq!(tracks[0].seconds, 5.);
+        server.join().unwrap();
+    }
+    #[test]
+    fn playback_falls_back_to_legacy_url_and_downloads_media() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for request_number in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = [0; 4096];
+                let n = socket.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..n]);
+                let body = match request_number {
+                    0 => {
+                        assert!(request.starts_with("GET /song/url/v1?"));
+                        r#"{"code":200,"data":[{"url":null}]}"#.to_owned()
+                    }
+                    1 => {
+                        assert!(request.starts_with("GET /song/url?"));
+                        assert!(request.contains("br=320000"));
+                        format!(r#"{{"code":200,"data":[{{"url":"http://{addr}/audio"}}]}}"#)
+                    }
+                    _ => {
+                        assert!(request.starts_with("GET /audio "));
+                        "audio bytes that are not HTML and exceed thirty two bytes".to_owned()
+                    }
+                };
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        let api = Api::new(&format!("http://{addr}"), String::new()).unwrap();
+        let bytes = api.audio(42, "exhigh").unwrap();
+        assert_eq!(bytes, b"audio bytes that are not HTML and exceed thirty two bytes");
         server.join().unwrap();
     }
     #[test]
