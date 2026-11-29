@@ -79,6 +79,8 @@ pub struct Collection {
     pub privacy: u64,
     #[serde(default)]
     pub subscribed: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub id: u64,
     pub title: String,
     pub cover: String,
@@ -109,6 +111,13 @@ impl Collection {
                 .as_bool()
                 .or_else(|| v["followed"].as_bool())
                 .unwrap_or(false),
+            tags: v["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
             id: v["id"].as_u64()?,
             title: v["name"].as_str()?.into(),
             cover: v
@@ -247,6 +256,7 @@ mod tests {
             "playCount": 12500,
             "trackCount": 42,
             "description": "歌单介绍",
+            "tags": ["流行", "清新"],
             "privacy": 10,
             "subscribed": true
         })).unwrap();
@@ -254,6 +264,7 @@ mod tests {
         assert_eq!(playlist.play_count, 12500);
         assert_eq!(playlist.track_count, 42);
         assert_eq!(playlist.description, "歌单介绍");
+        assert_eq!(playlist.tags, ["流行", "清新"]);
         assert_eq!(playlist.privacy, 10);
         assert!(playlist.subscribed);
         assert_eq!(playlist.cover, "https://example.test/cover.jpg");

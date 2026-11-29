@@ -139,6 +139,7 @@ impl Api {
                     "/cloud/publish" => c.cloud_publish(&q).await,
                     "/playlist/subscribe" => c.playlist_subscribe(&q).await,
                     "/playlist/delete" => c.playlist_delete(&q).await,
+                    "/playlist/update" => c.playlist_update(&q).await,
                     "/album/sub" => c.album_sub(&q).await,
                     "/artist/sub" => c.artist_sub(&q).await,
                     "/song/download/url" => c.song_download_url(&q).await,
@@ -944,6 +945,19 @@ impl Api {
         self.get("/playlist/delete", "", &[("id", id.to_string())])?;
         Ok(())
     }
+    pub fn update_playlist(&self, id: u64, name: &str, description: &str, tags: &str) -> Result<()> {
+        self.get(
+            "/playlist/update",
+            "",
+            &[
+                ("id", id.to_string()),
+                ("name", name.into()),
+                ("desc", description.into()),
+                ("tags", tags.into()),
+            ],
+        )?;
+        Ok(())
+    }
     pub fn subscribe_album(&self, id: u64, subscribe: bool) -> Result<()> {
         self.get(
             "/album/sub",
@@ -1122,7 +1136,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for request_number in 0..5 {
+            for request_number in 0..6 {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut request = [0; 8192];
                 let n = socket.read(&mut request).unwrap();
@@ -1145,8 +1159,17 @@ mod tests {
                     assert!(request.starts_with("GET /playlist/tracks?"));
                     assert!(request.contains("op=del") && request.contains("pid=7") && request.contains("tracks=42"));
                     r#"{"code":200}"#
-                } else {
+                } else if request_number == 4 {
                     assert!(request.starts_with("GET /playlist/delete?") && request.contains("id=7"));
+                    r#"{"code":200}"#
+                } else {
+                    assert!(request.starts_with("GET /playlist/update?"));
+                    let url = reqwest::Url::parse(&format!("http://localhost{}", request.split_whitespace().nth(1).unwrap())).unwrap();
+                    let params = url.query_pairs().collect::<std::collections::HashMap<_, _>>();
+                    assert_eq!(params.get("id").map(|v| v.as_ref()), Some("7"));
+                    assert_eq!(params.get("name").map(|v| v.as_ref()), Some("新名"));
+                    assert_eq!(params.get("desc").map(|v| v.as_ref()), Some("新介绍"));
+                    assert_eq!(params.get("tags").map(|v| v.as_ref()), Some("流行;清新"));
                     r#"{"code":200}"#
                 };
                 write!(
@@ -1171,6 +1194,7 @@ mod tests {
         api.subscribe_album(2, true).unwrap();
         api.remove_track(7, 42).unwrap();
         api.delete_playlist(7).unwrap();
+        api.update_playlist(7, "新名", "新介绍", "流行;清新").unwrap();
         server.join().unwrap();
     }
     #[test]

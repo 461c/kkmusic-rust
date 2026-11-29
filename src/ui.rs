@@ -234,6 +234,7 @@ enum Payload {
     ArtistSubscription(u64, bool),
     TrackRemoved(u64, u64),
     PlaylistDeleted(u64),
+    PlaylistUpdated(u64, String, String, Vec<String>),
     Changed(Option<(u64, bool)>),
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -309,6 +310,10 @@ pub struct App {
     lastfm_token: String,
     mine_tab: usize,
     editing_playlist: String,
+    edit_playlist_id: Option<u64>,
+    edit_playlist_name: String,
+    edit_playlist_description: String,
+    edit_playlist_tags: String,
     delete_playlist_confirm: Option<Collection>,
     library_query: String,
     playlist_query: String,
@@ -473,6 +478,10 @@ impl App {
             lastfm_token: String::new(),
             mine_tab: 0,
             editing_playlist: String::new(),
+            edit_playlist_id: None,
+            edit_playlist_name: String::new(),
+            edit_playlist_description: String::new(),
+            edit_playlist_tags: String::new(),
             delete_playlist_confirm: None,
             library_query: String::new(),
             playlist_query: String::new(),
@@ -1037,6 +1046,47 @@ impl App {
                     self.delete_playlist_confirm = None;
                     self.go(ctx, Page::Mine);
                     self.status = "歌单已删除".into();
+                }
+                Ok(Payload::PlaylistUpdated(id, name, description, tags)) => {
+                    let old_key = self.key();
+                    if let Some(Page::Playlist(collection)) = self.history.get_mut(self.at) {
+                        if collection.id == id {
+                            collection.title.clone_from(&name);
+                            collection.description.clone_from(&description);
+                            collection.tags.clone_from(&tags);
+                        }
+                    }
+                    if let Some(collection) = &mut self.content.collection {
+                        if collection.id == id {
+                            collection.title.clone_from(&name);
+                            collection.description.clone_from(&description);
+                            collection.tags.clone_from(&tags);
+                        }
+                    }
+                    let new_key = self.key();
+                    if let Some(cached) = self.cache.remove(&old_key) {
+                        self.cache.insert(new_key.clone(), cached);
+                    }
+                    if let Some(cached) = self.cache.get_mut(&new_key) {
+                        if let Some(collection) = &mut cached.collection {
+                            collection.title.clone_from(&name);
+                            collection.description.clone_from(&description);
+                            collection.tags.clone_from(&tags);
+                        }
+                    }
+                    if let Some(fresh) = self.fresh.remove(&old_key) {
+                        self.fresh.insert(new_key, fresh);
+                    }
+                    let mine_key = format!("{}:{}", self.scope, serde_json::to_string(&Page::Mine).unwrap());
+                    if let Some(mine) = self.cache.get_mut(&mine_key) {
+                        if let Some(collection) = mine.covers.iter_mut().find(|item| item.id == id) {
+                            collection.title.clone_from(&name);
+                            collection.description.clone_from(&description);
+                            collection.tags.clone_from(&tags);
+                        }
+                    }
+                    self.edit_playlist_id = None;
+                    self.status = "歌单信息已保存".into();
                 }
                 Ok(Payload::Imported(s)) => {
                     let old_device = self.prefs.device.clone();
@@ -2018,6 +2068,13 @@ impl App {
                         }
                         if !album && my_id == Some(details.owner) {
                             ui.menu_button("更多", |ui| {
+                                if ui.button("编辑信息").clicked() {
+                                    self.edit_playlist_id = Some(details.id);
+                                    self.edit_playlist_name.clone_from(&details.title);
+                                    self.edit_playlist_description.clone_from(&details.description);
+                                    self.edit_playlist_tags = details.tags.join(";");
+                                    ui.close_menu();
+                                }
                                 if ui.button("删除歌单").clicked() {
                                     self.delete_playlist_confirm = Some(details.clone());
                                     ui.close_menu();
@@ -3606,6 +3663,62 @@ impl eframe::App for App {
                 self.change(ctx, move |api| {
                     api.delete_playlist(id)?;
                     Ok(Payload::PlaylistDeleted(id))
+                });
+            }
+        }
+        if let Some(id) = self.edit_playlist_id {
+            let mut open = true;
+            let mut save = false;
+            let mut cancel = false;
+            Window::new("编辑歌单信息")
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .collapsible(false)
+                .resizable(true)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label("歌单名称");
+                    ui.add(TextEdit::singleline(&mut self.edit_playlist_name).desired_width(360.));
+                    ui.label("简介");
+                    ui.add(
+                        TextEdit::multiline(&mut self.edit_playlist_description)
+                            .desired_width(360.)
+                            .desired_rows(5),
+                    );
+                    ui.label("标签（用分号分隔）");
+                    ui.add(TextEdit::singleline(&mut self.edit_playlist_tags).desired_width(360.));
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        ui.add_enabled_ui(
+                            !self.change_busy
+                                && !self.prefs.offline
+                                && !self.session.is_empty()
+                                && !self.edit_playlist_name.trim().is_empty(),
+                            |ui| {
+                                if ui.button("保存").clicked() {
+                                    save = true;
+                                }
+                            },
+                        );
+                    });
+                });
+            if !open || cancel {
+                self.edit_playlist_id = None;
+            } else if save {
+                self.edit_playlist_id = None;
+                let name = self.edit_playlist_name.trim().to_owned();
+                let description = self.edit_playlist_description.trim().to_owned();
+                let tags = self
+                    .edit_playlist_tags
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|tag| !tag.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                self.change(ctx, move |api| {
+                    api.update_playlist(id, &name, &description, &tags.join(";"))?;
+                    Ok(Payload::PlaylistUpdated(id, name, description, tags))
                 });
             }
         }
