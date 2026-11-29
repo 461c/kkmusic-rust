@@ -1510,6 +1510,7 @@ impl App {
         let mut fav = None;
         let mut add = None;
         let mut remove_playlist_track = None;
+        let mut clear_upcoming = false;
         let mine = self.cache.get(&format!(
             "{}:{}",
             self.scope,
@@ -1530,6 +1531,14 @@ impl App {
             Page::Playlist(collection) if Some(collection.owner) == mine_id => Some(collection.id),
             _ => None,
         };
+        if queue {
+            ui.horizontal(|ui| {
+                ui.heading("播放队列");
+                if self.index + 1 < self.queue.len() && ui.button("清空后续曲目").clicked() {
+                    clear_upcoming = true;
+                }
+            });
+        }
         if !queue && !songs.is_empty() && ui.button("▶  播放全部").clicked() {
             match self.page() {
                 Page::Playlist(collection) => play_collection = Some((collection, false, 0)),
@@ -1704,6 +1713,9 @@ impl App {
             } else if i < self.index {
                 self.index -= 1;
             }
+        }
+        if clear_upcoming {
+            self.queue.truncate(self.index.saturating_add(1));
         }
         if let Some((collection, album, start)) = play_collection {
             self.play_collection(ctx, collection, album, start);
