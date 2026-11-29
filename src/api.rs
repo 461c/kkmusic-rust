@@ -629,11 +629,11 @@ mod tests {
         server.join().unwrap();
     }
     #[test]
-    fn playback_falls_back_to_legacy_url_and_downloads_media() {
+    fn playback_retries_sources_until_media_decodes() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for request_number in 0..3 {
+            for request_number in 0..5 {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut request = [0; 4096];
                 let n = socket.read(&mut request).unwrap();
@@ -646,6 +646,15 @@ mod tests {
                     1 => {
                         assert!(request.starts_with("GET /song/url?"));
                         assert!(request.contains("br=320000"));
+                        format!(r#"{{"code":200,"data":[{{"url":"http://{addr}/bad"}}]}}"#).into_bytes()
+                    }
+                    2 => {
+                        assert!(request.starts_with("GET /bad "));
+                        b"this is an invalid response body and cannot be decoded as audio".to_vec()
+                    }
+                    3 => {
+                        assert!(request.starts_with("GET /song/url/v1?"));
+                        assert!(request.contains("level=higher"));
                         format!(r#"{{"code":200,"data":[{{"url":"http://{addr}/audio"}}]}}"#).into_bytes()
                     }
                     _ => {

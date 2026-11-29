@@ -10,13 +10,14 @@ use std::{
     io::{Read, Write},
     path::PathBuf,
     sync::{mpsc, Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Cached = Option<Result<Arc<[u8]>, String>>;
 #[derive(Default)]
 struct State {
     entries: HashMap<String, Cached>,
+    failed: HashMap<String, Instant>,
     generation: u64,
 }
 struct Job {
@@ -116,6 +117,11 @@ impl Artwork {
                     if state.generation != job.generation || !state.entries.contains_key(&job.key) {
                         continue;
                     }
+                    if data.is_ok() {
+                        state.failed.remove(&job.key);
+                    } else {
+                        state.failed.insert(job.key.clone(), Instant::now());
+                    }
                     if !hit {
                         if let (Ok(bytes), Some(p)) = (&data, file) {
                             if let Some(dir) = p.parent() {
@@ -140,6 +146,7 @@ impl Artwork {
     pub fn clear(&self) -> Result<(), String> {
         let mut s = self.state.lock().unwrap();
         s.entries.clear();
+        s.failed.clear();
         s.generation += 1;
         if let Some(p) = root() {
             if p.exists() {
@@ -165,6 +172,13 @@ impl BytesLoader for Artwork {
         let online = parts.next() == Some("online");
         let url = parts.next().ok_or(LoadError::NotSupported)?;
         let mut s = self.state.lock().unwrap();
+        if s.failed
+            .get(uri)
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            s.failed.remove(uri);
+            s.entries.remove(uri);
+        }
         match s.entries.get(uri) {
             Some(Some(Ok(data))) => Ok(BytesPoll::Ready {
                 size: None,
@@ -190,12 +204,15 @@ impl BytesLoader for Artwork {
         }
     }
     fn forget(&self, uri: &str) {
-        self.state.lock().unwrap().entries.remove(uri);
+        let mut state = self.state.lock().unwrap();
+        state.entries.remove(uri);
+        state.failed.remove(uri);
     }
     fn forget_all(&self) {
         let mut s = self.state.lock().unwrap();
         s.generation += 1;
         s.entries.clear();
+        s.failed.clear();
     }
     fn byte_size(&self) -> usize {
         self.state
