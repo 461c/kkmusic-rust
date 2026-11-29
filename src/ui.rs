@@ -1182,9 +1182,15 @@ impl App {
     fn covers(&mut self, ui: &mut Ui, ctx: &Context) {
         let cols = (ui.available_width() / 212.).floor().clamp(2., 6.) as usize;
         let w = (ui.available_width() - 16. * (cols - 1) as f32) / cols as f32;
-        let can_play = matches!(self.page(), Page::Explore(_));
+        let play_kind = match self.page() {
+            Page::Explore(_) | Page::Mine | Page::Profile(_, Section::Created | Section::Saved) => {
+                Some(false)
+            }
+            Page::NewAlbums | Page::Albums | Page::ArtistAlbums(_) => Some(true),
+            _ => None,
+        };
         let mut open = None;
-        let mut play_playlist = None;
+        let mut play_collection = None;
         for row in self.content.covers.chunks(cols) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.;
@@ -1210,11 +1216,11 @@ impl App {
                         if self.prefs.show_play_counts && p.play_count > 0 {
                             ui.small(format!("{} 次播放", compact_count(p.play_count)));
                         }
-                        if can_play
+                        if play_kind.is_some()
                             && self.prefs.cover_play_button
                             && ui.small_button("▶ 播放").clicked()
                         {
-                            play_playlist = Some(p.clone());
+                            play_collection = Some((p.clone(), play_kind.unwrap_or_default()));
                         }
                     });
                 }
@@ -1237,11 +1243,16 @@ impl App {
                 },
             );
         }
-        if let Some(playlist) = play_playlist {
+        if let Some((collection, album)) = play_collection {
+            let target_page = if album {
+                Page::Album(collection.clone())
+            } else {
+                Page::Playlist(collection.clone())
+            };
             let key = format!(
                 "{}:{}",
                 self.scope,
-                serde_json::to_string(&Page::Playlist(playlist.clone())).unwrap()
+                serde_json::to_string(&target_page).unwrap()
             );
             if let Some(songs) = self
                 .cache
@@ -1252,14 +1263,22 @@ impl App {
             {
                 self.queue = songs;
                 self.play(ctx, 0);
-                self.source_id = playlist.id;
+                self.source_id = collection.id;
             } else {
-                let id = playlist.id;
+                let id = collection.id;
                 self.page_id += 1;
                 self.loading = true;
-                self.status = "正在读取歌单…".into();
+                self.status = if album {
+                    "正在读取专辑…".into()
+                } else {
+                    "正在读取歌单…".into()
+                };
                 self.task(ctx, Job::Page, self.page_id, move |api| {
-                    let (mut songs, ids) = api.playlist(id)?;
+                    let (mut songs, ids) = if album {
+                        (api.album(id)?, Vec::new())
+                    } else {
+                        api.playlist(id)?
+                    };
                     let mut offset = songs.len();
                     while offset < ids.len() {
                         let end = (offset + 50).min(ids.len());
@@ -3145,7 +3164,7 @@ impl eframe::App for App {
             }
             _ => false,
         };
-        let artwork_available = !self.prefs.offline || eligible;
+        let artwork_available = !self.prefs.offline || eligible || self.show_lyrics;
         ctx.data_mut(|d| {
             d.insert_temp(
                 Id::new("artwork-scope"),
